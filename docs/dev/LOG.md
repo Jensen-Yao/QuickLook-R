@@ -5402,3 +5402,26 @@ PDF 多页连续滚动与图片贴图原先把 `FillRect(白) + StretchDIBits` �
 - 本地已创建 annotated tag `v1.15.18`（指向发布记录提交 `aa0afa1`）；未 `git push` —— 远端 `Lovepeace-art/QuickLook-R` 对当前账号 Jensen-Yao 返回 `Permission ... denied`（403），需要仓库所有者/协作者权限。
 - 桌面端到端 `smoke.ps1` / `verify-docx` / `verify-pptx` / `verify-sheet` / `verify-media` / `verify-multiwin` 未跑（本机无夹具）；仅实机验证了图片 / PDF / 视频。
 - `scripts/install.ps1` 在本机第二次运行时在复制文件后卡住（CPU 空转、卸载项未更新），本次改为停止进程后覆盖复制 exe/插件并手动更新卸载项版本；脚本卡住问题待查。
+
+## 2026-12-30 · 公开仓库迁移 + UIZZE 落地页 + Release / GitHub Pages
+
+### 做了什么
+
+- 新建 GitHub 公开仓库 `Jensen-Yao/QuickLook-R`（原 `origin` 改名 `upstream`），推送 `main`（含 1.15.18 的 14 个提交与站点提交）和全部 19 个 tag；`gh repo set-default` 指向新仓库。
+- 仓库 About：描述、主页 `https://jensen-yao.github.io/QuickLook-R/`、topics（file-preview / quicklook / rust / win32 / windows / desktop-app 等 9 项）。
+- 创建 Release `v1.15.18`：上传 `qlrust-1.15.18-win64.zip`（21,500,754 字节）与 `SHA256SUMS.txt`；远端下载包 SHA256 与本地一致（`4c56…131a`）。
+- 启用 GitHub Pages（main /docs，`https.enforced`），`.nojekyll`；构建状态 `built`，首页 200，字体/OG/截图资源均 200。
+- 按 UIZZE `ui-design`（new-work / craft）重做 `docs/index.html` + README：参考 Normal Tools（纸面编辑风目录）、Retool（单一主标题/主操作）、ToDesktop（主次 CTA 与证据列），只取结构经验；改为米白 `#F4F1E8` + 墨黑 `#171713` + 钴蓝 `#174EA6` 的账本式排版，去掉渐变/玻璃/图标卡片网格。新增 `docs/assets/{logo.svg,logo.png,og-image.png}` 与本地 Space Grotesk woff2（SIL OFL，含 OFL.txt）。设计契约见 `docs/dev/SITE-DESIGN.md`。
+- 交互：截图原生 `<dialog>` 灯箱（按钮/遮罩/Esc 关闭）、复制 SHA-256、移动端「目录」下拉；`:focus-visible` 与 `prefers-reduced-motion` 处理。
+
+### 验证
+
+- 1280×800 与 CDP 强制 390×844（`Emulation.setDeviceMetricsOverride`，注意 Edge Windows `--window-size` 最小布局宽度不是 390）：`documentElement.scrollWidth === innerWidth`（1280/390），无溢出元素；线上页面所有图片 `complete && naturalWidth>0`。
+- 交互实测：灯箱 `open=true` 且图片加载、关闭后 `open=false`；复制按钮变「已复制 ✓」；移动目录 `aria-expanded` 同步开合。
+- `verify-docsync.ps1` 8 PASS / 0 FAIL；`README` 本地资源引用 0 缺失；`docs/index.html` 本地资源引用 0 缺失。
+- Release 资产：zip 21,500,754 字节、SHA256SUMS.txt 1147 字节；远端下载 zip SHA256 复核一致。
+
+### 备注
+
+- `Lovepeace-art/QuickLook-R` 对 `Jensen-Yao` 为只读（push 403），因此按用户确认新建独立公开仓库并推送到 `Jensen-Yao/QuickLook-R`。
+- 页面版本/大小/哈希更新时同步 `docs/index.html`、`README.md`、`docs/assets/og-image.png`（生成脚本 `_sitebuild/gen_og_light.py` 不入库，见 SITE-DESIGN.md）。

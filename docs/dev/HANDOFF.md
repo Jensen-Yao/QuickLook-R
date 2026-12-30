@@ -1531,3 +1531,14 @@ media 15 / mediashape 13。
 - 安装：覆盖复制到 `%LOCALAPPDATA%\Programs\QLRust`，卸载项 `DisplayVersion=1.15.18`，开机自启保持；实机 `=== 启动 QLRust 1.15.18 ===`、`loaded=6 extensions=58 errors=0`，图片 9 ms / PDF 4 ms / 视频 libmpv 正常，无 ERROR。
 - 已知：`scripts/install.ps1` 本机二次运行会卡在复制后（CPU 空转，未定位）；本次未用它，改手动覆盖 exe/插件并更新卸载项。桌面端到端脚本（docx/pptx/sheet/media/multiwin）因缺夹具未跑。
 - 下一步：`git push` 被 GitHub 拒绝（`Permission to Lovepeace-art/QuickLook-R.git denied to Jensen-Yao`，403），需仓库所有者把当前账号加入协作者或用所有者账号推送；有权限后 `git push origin main --tags`，再创建 GitHub Release（上传 `dist\qlrust-1.15.18-win64.zip` + SHA256SUMS）；在带夹具机器补跑端到端；排查 `install.ps1` 二次运行卡住。
+
+### 2026-12-30 · 已迁移到 Jensen-Yao/QuickLook-R（公开）+ Release + Pages + UIZZE 落地页
+
+- 仓库：新建公开 `Jensen-Yao/QuickLook-R`；本地 `origin` → 新仓库，`upstream` → `Lovepeace-art/QuickLook-R`（只读，403 保留历史说明）；推送 `main` 与全部 19 个 tag（含 `v1.15.18`，annotated tag 指向 1.15.18 发布记录 `5cf8cef`）。
+- About：描述 + 主页 `https://jensen-yao.github.io/QuickLook-R/` + 9 个 topics。
+- Release `v1.15.18`：资产 `qlrust-1.15.18-win64.zip` 21,500,754 字节、`SHA256SUMS.txt` 1,147 字节；下载复核 SHA256 `4c56f202bb50e9099787a445e7a40446620140c7fd8410de5ae696e1cb57131a`。注意：tag 指向 `5cf8cef`，而 `main` 在其后多了站点提交 `c905a15` 与记录提交，属正常（发布提交后仅文档/站点变化）。
+- Pages：main `/docs`，`https_enforced=true`，构建 `built`，`https://jensen-yao.github.io/QuickLook-R/` 返回 200；线上字体（Space Grotesk 400/700）、OG、截图资源均 200；线上图片全部加载。
+- 站点按 UIZZE `ui-design` 重做：纸面 `#F4F1E8` / 墨黑 `#171713` / 钴蓝 `#174EA6`，两列标本首屏、账本数字带、编号 feature rows、两列砌体截图灯箱、目录式格式索引、墨黑下载带；无渐变/玻璃/图标卡片网格。设计契约与参考（Normal Tools / Retool / ToDesktop，UIZZE 链接）见 `docs/dev/SITE-DESIGN.md`；README 同步重写（徽章、logo、截图、快速开始、格式表、FAQ）。
+- 验证：desktop 1280 / CDP 390 无横向溢出；灯箱开合、复制 SHA-256、移动目录开合实测；`verify-docsync` 8 PASS；本地资源引用 0 缺失。
+- 环境坑：Edge Windows headless `--window-size=390` 实际 `innerWidth=492`（最小布局宽度），移动端验证必须用 CDP `Emulation.setDeviceMetricsOverride`（脚本思路见 `_sitebuild/mobile.mjs`，不入库）。
+- 下一步：带夹具机器补跑端到端；排查 `install.ps1` 二次运行卡住；后续版本更新时同步 README / index / OG / Release。
