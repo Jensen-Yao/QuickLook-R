@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="QLRust logo">
+  <defs>
+    <linearGradient id="qlr-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#3070e8"/>
+      <stop offset="1" stop-color="#13409f"/>
+    </linearGradient>
+  </defs>
+  <rect x="5" y="5" width="118" height="118" rx="29" fill="url(#qlr-bg)"/>
+  <circle cx="58" cy="57" r="26.5" fill="none" stroke="#fff" stroke-width="11"/>
+  <path d="M77.5 76.5 L101 100" fill="none" stroke="#fff" stroke-width="12" stroke-linecap="round"/>
+</svg>
