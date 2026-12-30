@@ -389,12 +389,15 @@ try {
     # 2) 复制文件
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     $copied = @()
-    foreach ($name in @('qlrust.exe', 'pdfium.dll', 'README.txt', 'LICENSE.txt')) {
+    foreach ($name in @('qlrust.exe', 'pdfium.dll', 'libmpv-2.dll', 'libgcc_s_seh-1.dll', 'libwinpthread-1.dll', 'README.txt', 'LICENSE.txt')) {
         $from = Join-Path $source $name
         if (Test-Path $from) {
             Copy-Item $from -Destination $InstallDir -Force
             $copied += $name
         }
+    }
+    if (-not (Test-Path (Join-Path $InstallDir 'libmpv-2.dll'))) {
+        Write-Warning '未找到 libmpv-2.dll：视频预览将不可用，请使用完整发行包安装。'
     }
     # 插件目录（可缺省：没有插件也能正常用四类内置格式）
     $pluginSrc = Join-Path $source 'plugins'

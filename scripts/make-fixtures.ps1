@@ -1,4 +1,4 @@
-# 生成基准/样本夹具（M6 A6.4/A6.7）
+﻿# 生成基准/样本夹具（M6 A6.4/A6.7）
 #
 # 夹具不进仓库（图片/大文本动辄几十 MB），所以进 CI 前先用本脚本现场造。
 #   pwsh -NoProfile -File scripts\make-fixtures.ps1                       # 默认一套（小，约 20 MB）
@@ -52,13 +52,17 @@ function New-GradientImage {
     $pen.Dispose()
     $font.Dispose()
 
-    if ($Format -eq "png") {
-        $bmp.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
-    } else {
-        $codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq "image/jpeg" }
-        $params = New-Object System.Drawing.Imaging.EncoderParameters(1)
-        $params.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality, $Quality)
-        $bmp.Save($Path, $codec, $params)
+    switch ($Format.ToLowerInvariant()) {
+        "png" { $bmp.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png) }
+        "bmp" { $bmp.Save($Path, [System.Drawing.Imaging.ImageFormat]::Bmp) }
+        "gif" { $bmp.Save($Path, [System.Drawing.Imaging.ImageFormat]::Gif) }
+        { $_ -in @("tif", "tiff") } { $bmp.Save($Path, [System.Drawing.Imaging.ImageFormat]::Tiff) }
+        default {
+            $codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq "image/jpeg" }
+            $params = New-Object System.Drawing.Imaging.EncoderParameters(1)
+            $params.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality, $Quality)
+            $bmp.Save($Path, $codec, $params)
+        }
     }
     $bmp.Dispose()
     Write-Output ("  {0}  {1:N0} 字节" -f (Split-Path -Leaf $Path), (Get-Item $Path).Length)
@@ -224,7 +228,7 @@ if ($Matrix) {
         [System.IO.File]::WriteAllText((Join-Path $matrixDir ("markdown\{0:D2}_doc{1}.md" -f $n, $i)), $md, (New-Object System.Text.UTF8Encoding($false)))
     }
     $n++
-    [System.IO.File]::WriteAllText((Join-Path $matrixDir ("markdown\{0:D2}_unclosed-fence.md" -f $n)), "```ncode never closed`n", (New-Object System.Text.UTF8Encoding($false)))
+    [System.IO.File]::WriteAllText((Join-Path $matrixDir ("markdown\{0:D2}_unclosed-fence.md" -f $n)), ('```' + "`ncode never closed`n"), (New-Object System.Text.UTF8Encoding($false)))
     $n++
     [System.IO.File]::WriteAllText((Join-Path $matrixDir ("markdown\{0:D2}_no-blocks.md" -f $n)), ("纯段落文本 " * 100), (New-Object System.Text.UTF8Encoding($false)))
     $n++

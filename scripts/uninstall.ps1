@@ -104,9 +104,9 @@ function Remove-RegDefaultValue {
 
 function Remove-RegValueIfExists {
     param([string]$KeyPath, [string]$Name)
-    if (-not (Test-Path $KeyPath)) { return $false }
-    if ($null -eq (Get-ItemProperty -Path $KeyPath -Name $Name -ErrorAction SilentlyContinue)) { return $false }
-    Remove-ItemProperty -Path $KeyPath -Name $Name -Force
+    if (-not (Test-Path -LiteralPath $KeyPath)) { return $false }
+    if ($null -eq (Get-ItemProperty -LiteralPath $KeyPath -Name $Name -ErrorAction SilentlyContinue)) { return $false }
+    Remove-ItemProperty -LiteralPath $KeyPath -Name $Name -Force
     return $true
 }
 
@@ -114,9 +114,9 @@ function Remove-RegValueIfExists {
 function Get-DefaultBackupValue {
     param([string]$Ext)
     $bk = Join-Path $RustKey 'DefaultBackup'
-    if (-not (Test-Path $bk)) { return $null }
-    if ($null -eq (Get-ItemProperty -Path $bk -Name $Ext -ErrorAction SilentlyContinue)) { return $null }
-    return [string](Get-ItemPropertyValue -Path $bk -Name $Ext -ErrorAction SilentlyContinue)
+    if (-not (Test-Path -LiteralPath $bk)) { return $null }
+    if ($null -eq (Get-ItemProperty -LiteralPath $bk -Name $Ext -ErrorAction SilentlyContinue)) { return $null }
+    return [string](Get-ItemPropertyValue -LiteralPath $bk -Name $Ext -ErrorAction SilentlyContinue)
 }
 
 # ---------------------------------------------------------------------------
@@ -144,6 +144,25 @@ function Stop-Qlr {
 # ---------------------------------------------------------------------------
 try {
     $exe = Join-Path $InstallDir 'qlrust.exe'
+    $resolvedInstall = [System.IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
+    $defaultInstall = [System.IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'Programs\QLRust')).TrimEnd('\')
+    $forbidden = @(
+        [System.IO.Path]::GetPathRoot($resolvedInstall),
+        $env:USERPROFILE,
+        $env:LOCALAPPDATA,
+        $env:APPDATA,
+        $env:WINDIR,
+        $env:ProgramFiles,
+        ${env:ProgramFiles(x86)},
+        $env:TEMP,
+        $env:TMP
+    ) | Where-Object { $_ } | ForEach-Object { [System.IO.Path]::GetFullPath($_).TrimEnd('\') }
+    if ($resolvedInstall -in $forbidden) {
+        throw "拒绝删除受保护目录：$InstallDir"
+    }
+    if ((Test-Path -LiteralPath $InstallDir) -and ($resolvedInstall -ne $defaultInstall) -and -not (Test-Path -LiteralPath $exe)) {
+        throw "拒绝删除：自定义安装目录不包含 qlrust.exe：$InstallDir"
+    }
 
     Say 'QLRust 卸载器'
     Say "  安装目录: $InstallDir"
@@ -169,17 +188,17 @@ try {
 
     # 2a) ProgID 本体（双击最终落到它的 shell\open\command）
     $progKey = Join-Path $ClassesRoot $ProgId
-    $hadProgId = Test-Path $progKey
-    if ($hadProgId) { Remove-Item $progKey -Recurse -Force }
+    $hadProgId = Test-Path -LiteralPath $progKey
+    if ($hadProgId) { Remove-Item -LiteralPath $progKey -Recurse -Force }
 
     # 2b) "打开方式"里的可执行体条目
     $appsKey = Join-Path $ClassesRoot 'Applications\qlrust.exe'
-    $hadApps = Test-Path $appsKey
-    if ($hadApps) { Remove-Item $appsKey -Recurse -Force }
+    $hadApps = Test-Path -LiteralPath $appsKey
+    if ($hadApps) { Remove-Item -LiteralPath $appsKey -Recurse -Force }
 
     # 2c) 每个扩展名：默认值 + OpenWithProgids 里名叫 QLRust.File 的那一条
-    if (Test-Path $ClassesRoot) {
-        Get-ChildItem $ClassesRoot -ErrorAction SilentlyContinue |
+    if (Test-Path -LiteralPath $ClassesRoot) {
+        Get-ChildItem -LiteralPath $ClassesRoot -ErrorAction SilentlyContinue |
             Where-Object { $_.PSChildName -like '.*' } |
             ForEach-Object {
                 $ext = $_.PSChildName
@@ -202,41 +221,41 @@ try {
 
                 # OpenWithProgids：只删值为/名为 QLRust.File 的条目，别人的一律不动
                 $openWith = Join-Path $extKey 'OpenWithProgids'
-                if (Test-Path $openWith) {
-                    $item = Get-Item $openWith
+                if (Test-Path -LiteralPath $openWith) {
+                    $item = Get-Item -LiteralPath $openWith
                     $names = @($item.GetValueNames())
                     foreach ($name in $names) {
                         # 正常是"值名 = QLRust.File、内容为空"；也兼容"值名随便、内容 = QLRust.File"
                         if ($name -eq $ProgId -or ($name -ne '' -and [string]$item.GetValue($name) -eq $ProgId)) {
-                            Remove-ItemProperty -Path $openWith -Name $name -Force
+                            Remove-ItemProperty -LiteralPath $openWith -Name $name -Force
                             $openWithCount++
                         }
                     }
-                    if ((Get-Item $openWith).GetValueNames().Count -eq 0 -and
-                        @(Get-ChildItem $openWith -ErrorAction SilentlyContinue).Count -eq 0) {
-                        Remove-Item $openWith -Force
+                    if ((Get-Item -LiteralPath $openWith).GetValueNames().Count -eq 0 -and
+                        @(Get-ChildItem -LiteralPath $openWith -ErrorAction SilentlyContinue).Count -eq 0) {
+                        Remove-Item -LiteralPath $openWith -Force
                     }
                 }
             }
     }
 
     # 2d) FileExts 里的"打开方式"记忆（资源管理器写的 MRU，不清会留下 qlrust.exe 残影）
-    if (Test-Path $FileExtsRoot) {
-        Get-ChildItem $FileExtsRoot -ErrorAction SilentlyContinue | ForEach-Object {
+    if (Test-Path -LiteralPath $FileExtsRoot) {
+        Get-ChildItem -LiteralPath $FileExtsRoot -ErrorAction SilentlyContinue | ForEach-Object {
             $owp = Join-Path $_.PSPath 'OpenWithProgids'
-            if (Test-Path $owp) {
-                if ((Get-Item $owp).GetValueNames() -contains $ProgId) {
-                    Remove-ItemProperty -Path $owp -Name $ProgId -Force
+            if (Test-Path -LiteralPath $owp) {
+                if ((Get-Item -LiteralPath $owp).GetValueNames() -contains $ProgId) {
+                    Remove-ItemProperty -LiteralPath $owp -Name $ProgId -Force
                     $mruCount++
                 }
             }
             $owl = Join-Path $_.PSPath 'OpenWithList'
-            if (Test-Path $owl) {
-                $item = Get-Item $owl
+            if (Test-Path -LiteralPath $owl) {
+                $item = Get-Item -LiteralPath $owl
                 foreach ($name in @($item.GetValueNames())) {
                     if ($name -eq 'MRUList') { continue }
                     if ([string]$item.GetValue($name) -eq 'qlrust.exe') {
-                        Remove-ItemProperty -Path $owl -Name $name -Force
+                        Remove-ItemProperty -LiteralPath $owl -Name $name -Force
                         $mruCount++
                     }
                 }
@@ -246,35 +265,35 @@ try {
 
     # 3) Capabilities / RegisteredApplications（"默认应用"里的候选列表）
     $caps = Join-Path $RustKey 'Capabilities'
-    $hadCaps = Test-Path $caps
-    if ($hadCaps) { Remove-Item $caps -Recurse -Force }
+    $hadCaps = Test-Path -LiteralPath $caps
+    if ($hadCaps) { Remove-Item -LiteralPath $caps -Recurse -Force }
     $hadRegApp = Remove-RegValueIfExists -KeyPath $RegAppsKey -Name 'QLRust'
 
     # 4) 卸载项
-    $hadUninstall = Test-Path $UninstallKey
-    if ($hadUninstall) { Remove-Item $UninstallKey -Recurse -Force }
+    $hadUninstall = Test-Path -LiteralPath $UninstallKey
+    if ($hadUninstall) { Remove-Item -LiteralPath $UninstallKey -Recurse -Force }
 
     # 5) 开机自启
     $hadRun = Remove-RegValueIfExists -KeyPath $RunKey -Name 'QLRust'
 
     # 6) 开始菜单快捷方式
-    $hadLnk = Test-Path $StartMenu
-    if ($hadLnk) { Remove-Item $StartMenu -Force }
+    $hadLnk = Test-Path -LiteralPath $StartMenu
+    if ($hadLnk) { Remove-Item -LiteralPath $StartMenu -Force }
 
     # 7) 程序文件（-KeepData 不影响这里：程序文件永远删）
-    $hadInstallDir = Test-Path $InstallDir
+    $hadInstallDir = Test-Path -LiteralPath $InstallDir
     if ($hadInstallDir) {
-        Remove-Item $InstallDir -Recurse -Force
-        if (Test-Path $InstallDir) { throw "删除安装目录失败（可能有文件被占用）：$InstallDir" }
+        Remove-Item -LiteralPath $InstallDir -Recurse -Force
+        if (Test-Path -LiteralPath $InstallDir) { throw "删除安装目录失败（可能有文件被占用）：$InstallDir" }
     }
 
     # 8) 用户数据 + 自己的软件键（-KeepData 时都留着）
     $hadData = $false
     if (-not $KeepData) {
-        $hadData = Test-Path $DataDir
-        if ($hadData) { Remove-Item $DataDir -Recurse -Force }
-        $hadRust = Test-Path $RustKey
-        if ($hadRust) { Remove-Item $RustKey -Recurse -Force }
+        $hadData = Test-Path -LiteralPath $DataDir
+        if ($hadData) { Remove-Item -LiteralPath $DataDir -Recurse -Force }
+        $hadRust = Test-Path -LiteralPath $RustKey
+        if ($hadRust) { Remove-Item -LiteralPath $RustKey -Recurse -Force }
     }
 
     # -----------------------------------------------------------------------
@@ -311,11 +330,11 @@ try {
 
     # 退役后仍然可能"看起来还在抢"的唯一来源：UserChoice（哈希保护，卸载器动不了）
     $ucStale = @()
-    if (Test-Path $FileExtsRoot) {
-        Get-ChildItem $FileExtsRoot -ErrorAction SilentlyContinue | ForEach-Object {
+    if (Test-Path -LiteralPath $FileExtsRoot) {
+        Get-ChildItem -LiteralPath $FileExtsRoot -ErrorAction SilentlyContinue | ForEach-Object {
             $uc = Join-Path $_.PSPath 'UserChoice'
-            if (Test-Path $uc) {
-                $p = Get-ItemProperty -Path $uc -Name 'ProgId' -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $uc) {
+                $p = Get-ItemProperty -LiteralPath $uc -Name 'ProgId' -ErrorAction SilentlyContinue
                 if ($null -ne $p -and [string]$p.ProgId -eq $ProgId) { $ucStale += $_.PSChildName }
             }
         }

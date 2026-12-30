@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     打发布包：dist\qlrust-<版本>-win64\ + 同名 zip + SHA256SUMS.txt。
 
@@ -93,15 +93,12 @@ try {
             if (Test-Path $dp) { Copy-Item $dp $out }
         }
     } else {
-        Write-Warning '未找到 libmpv-2.dll：视频将回退 MF（无声）。'
+        Write-Warning '未找到 libmpv-2.dll：视频预览将不可用（1.15.10 起已移除 MF 回退）。'
     }
-    # 插件：**所有**构建出来的插件 dll 一律随包（1.15.16 起）。
-    #
-    # 用户决定废除"按需安装 dll 插件"的约定：少一个 dll = 少一类格式能看
-    # （字体 / rtf / webp+RAW / tar / 旧 Office 保真），用户却只看到"这文件打不开"。
-    # 体积代价 ~0.6 MB（压缩后更小），换来"装完即全格式"，不值得再让用户自己判断。
-    # `-WithOptionalPlugins` 保留为兼容开关（现在是默认行为，不再改变结果）。
+    # 插件：除示例插件 qlr_plugin_demo.dll（会劫持 .flv 画假彩条）外，其余正式插件全部随包。
+    # `-WithOptionalPlugins` 保留为兼容开关（不再改变结果）。
     $bundled = Get-ChildItem (Join-Path $repo 'target\release') -Filter 'qlr_plugin_*.dll' -File |
+        Where-Object { $_.Name -ne 'qlr_plugin_demo.dll' } |
         Sort-Object Name |
         ForEach-Object { $_.Name }
     if ($WithOptionalPlugins) {

@@ -1,4 +1,4 @@
-# 文档一致性守卫（纯静态，无需夹具/无需起进程）
+﻿# 文档一致性守卫（纯静态，无需夹具/无需起进程）
 #
 # 目的：README 是最容易过时的文件。本脚本把 README 里几处"真值"与源码对账，
 # 一旦源码版本号 / 扩展名集合 / 格式类数变化而 README 没跟上，就 FAIL。
@@ -57,9 +57,11 @@ foreach ($m in $ms) {
 $extCount  = ($all | Sort-Object -Unique).Count
 $kindCount = $ms.Count
 
-# README 表格「**N（内置，另有插件扩展）**」
-$rm = [regex]::Match($readme, '\*\*(\d+)（内置')
-$readmeExt = if ($rm.Success) { [int]$rm.Groups[1].Value } else { -1 }
+# README 表格「**N（内置…）**」或「**…N 个内置扩展名…**」
+$rm = [regex]::Match($readme, '(?:\*\*(\d+)（内置|(\d+)\s*个内置扩展名)')
+$readmeExt = if ($rm.Success) {
+    [int]($(if ($rm.Groups[1].Success) { $rm.Groups[1].Value } else { $rm.Groups[2].Value }))
+} else { -1 }
 OK ("README 扩展名数 == 源码去重数") ($readmeExt -eq $extCount) ("README={0} 源码={1}" -f $readmeExt, $extCount)
 
 # README「N 类格式后端」

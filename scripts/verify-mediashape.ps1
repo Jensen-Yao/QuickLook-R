@@ -1,4 +1,4 @@
-# 1.8.1 形状/交互专项验证：Excel 能点选单元格 + 图片/视频窗口比例锁死 + Excel 改大小无白边
+﻿# 1.8.1 形状/交互专项验证：Excel 能点选单元格 + 图片/视频窗口比例锁死 + Excel 改大小无白边
 #
 # 验证的事（全靠日志 + PrintWindow 截图 + 真鼠标注入，不靠眼睛）：
 #   1. Excel 预览打开后**没有文字占位页**：第一帧到内容帧之间，内容区不该出现"文件信息页"；
@@ -49,6 +49,10 @@ if (Test-Path $work) {
 New-Item -ItemType Directory -Path $work -Force | Out-Null
 $app = Join-Path $work "qlrust.exe"
 Copy-Item $Exe $app
+foreach ($dep in @("pdfium.dll", "libmpv-2.dll", "libgcc_s_seh-1.dll", "libwinpthread-1.dll")) {
+    $depPath = Join-Path (Split-Path -Parent $Exe) $dep
+    if (Test-Path $depPath) { Copy-Item $depPath $work -Force }
+}
 New-Item -ItemType File -Path (Join-Path $work "portable.lock") | Out-Null
 # 插件目录要跟着铺：`.xlsx` 在真实安装形态里由 office 插件注册，少了插件
 # `format::kind_for_path` 会退回 unsupported → `SHOW 拒绝 kind=unsupported`，
