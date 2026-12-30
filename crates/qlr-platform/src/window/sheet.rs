@@ -649,29 +649,50 @@ impl<'a> SheetSizes<'a> {
 
     /// 内容坐标 → 列号（考虑调整；越界给最后一列）。
     pub fn col_at(&self, sheet: &Sheet, x: i64) -> u32 {
-        // 先把 x 折回"文件坐标"：减去落在它左边的所有额外宽度，再二分。
-        let mut base = x;
+        // 维护左侧累计额外宽度 prior：第 col 列的视觉区间为
+        // [col_x(col) + prior, col_x(col + 1) + prior + delta)。
+        let mut prior = 0i64;
         for (col, delta) in self.col_extra {
-            if sheet.col_x(*col) <= base {
-                base = base.saturating_sub(i64::from(*delta));
-            } else {
+            if *col >= sheet.cols {
                 break;
             }
+            let vis_start = sheet.col_x(*col).saturating_add(prior);
+            if x < vis_start {
+                return sheet.col_at(x.saturating_sub(prior));
+            }
+            let vis_end = sheet
+                .col_x(col.saturating_add(1))
+                .saturating_add(prior)
+                .saturating_add(i64::from(*delta));
+            if x < vis_end {
+                return *col;
+            }
+            prior = prior.saturating_add(i64::from(*delta));
         }
-        sheet.col_at(base)
+        sheet.col_at(x.saturating_sub(prior))
     }
 
     /// 内容坐标 → 行号（考虑调整；越界给最后一行）。
     pub fn row_at(&self, sheet: &Sheet, y: i64) -> u32 {
-        let mut base = y;
+        let mut prior = 0i64;
         for (row, delta) in self.row_extra {
-            if sheet.row_y(*row) <= base {
-                base = base.saturating_sub(i64::from(*delta));
-            } else {
+            if *row >= sheet.rows {
                 break;
             }
+            let vis_start = sheet.row_y(*row).saturating_add(prior);
+            if y < vis_start {
+                return sheet.row_at(y.saturating_sub(prior));
+            }
+            let vis_end = sheet
+                .row_y(row.saturating_add(1))
+                .saturating_add(prior)
+                .saturating_add(i64::from(*delta));
+            if y < vis_end {
+                return *row;
+            }
+            prior = prior.saturating_add(i64::from(*delta));
         }
-        sheet.row_at(base)
+        sheet.row_at(y.saturating_sub(prior))
     }
 
     /// 总宽/总高（含所有调整，**不含**表头）。
@@ -2162,11 +2183,19 @@ pub fn sheet_divider_at(
         return None;
     }
     let m = Metrics::current();
-    let grab = DIVIDER_GRAB;
+    let grab = dpi::cpx(DIVIDER_GRAB).max(2);
+    let frozen_cols = sheet.frozen_cols.min(sheet.cols);
+    let frozen_rows = sheet.frozen_rows.min(sheet.rows);
 
-    // 列号条：找最近的列右边界
+    // 列号条：找最近的列右边界（冻结区不叠加滚动偏移）
     if py < m.header_h && px >= m.header_w {
-        let body_x = i64::from(px - m.header_w).saturating_add(i64::from(scroll_x.max(0)));
+        let local_x = i64::from(px - m.header_w);
+        let frozen_w = sizes.col_x(sheet, frozen_cols);
+        let body_x = if local_x < frozen_w {
+            local_x
+        } else {
+            local_x.saturating_add(i64::from(scroll_x.max(0)))
+        };
         let near = sizes.col_at(sheet, body_x);
         for col in near.saturating_sub(1)..=near.min(sheet.cols.saturating_sub(1)) {
             let edge = sizes.col_x(sheet, col.saturating_add(1));
@@ -2180,9 +2209,15 @@ pub fn sheet_divider_at(
         return None;
     }
 
-    // 行号条：找最近的行下边界
+    // 行号条：找最近的行下边界（冻结区不叠加滚动偏移）
     if px < m.header_w && py >= m.header_h {
-        let body_y = i64::from(py - m.header_h).saturating_add(i64::from(scroll_y.max(0)));
+        let local_y = i64::from(py - m.header_h);
+        let frozen_h = sizes.row_y(sheet, frozen_rows);
+        let body_y = if local_y < frozen_h {
+            local_y
+        } else {
+            local_y.saturating_add(i64::from(scroll_y.max(0)))
+        };
         let near = sizes.row_at(sheet, body_y);
         for row in near.saturating_sub(1)..=near.min(sheet.rows.saturating_sub(1)) {
             let edge = sizes.row_y(sheet, row.saturating_add(1));
@@ -2542,6 +2577,36 @@ mod tests {
         assert_eq!(rsizes.row_at(&s, 40), 0, "加高后的第 0 行仍是第 0 行");
         assert_eq!(rsizes.row_at(&s, 44), 0);
         assert_eq!(rsizes.row_at(&s, 46), 1, "越过加高行后是第 1 行");
+
+        // 仅加宽第 1 列（col > 0）：A=[0,10), B=[10,60), C=[60,70)。
+        let mid_extra = [(1u32, 40i32)];
+        let mid_sizes = SheetSizes {
+            col_extra: &mid_extra,
+            row_extra: &[],
+        };
+        assert_eq!(mid_sizes.col_at(&s, 5), 0);
+        assert_eq!(
+            mid_sizes.col_at(&s, 15),
+            1,
+            "加宽的第 1 列内不应错落回第 0 列"
+        );
+        assert_eq!(mid_sizes.col_at(&s, 59), 1);
+        assert_eq!(mid_sizes.col_at(&s, 61), 2);
+
+        // 同时加宽第 0 列和第 1 列：A=[0,50), B=[50,100), C=[100,110)。
+        let both_extra = [(0u32, 40i32), (1u32, 40i32)];
+        let both_sizes = SheetSizes {
+            col_extra: &both_extra,
+            row_extra: &[],
+        };
+        assert_eq!(both_sizes.col_at(&s, 49), 0);
+        assert_eq!(
+            both_sizes.col_at(&s, 60),
+            1,
+            "双列加宽后第 1 列内不应错落回第 0 列"
+        );
+        assert_eq!(both_sizes.col_at(&s, 99), 1);
+        assert_eq!(both_sizes.col_at(&s, 101), 2);
     }
 
     #[test]

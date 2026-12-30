@@ -33,15 +33,16 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumChildWindows,
-    GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowRect, HWND_NOTOPMOST,
-    HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
-    IDC_SIZEWE, IDI_APPLICATION, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW,
-    MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MSG, MessageBoxW, PostMessageW,
-    PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SW_SHOWNOACTIVATE,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
-    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_KEYDOWN, WM_KEYUP, WM_MOUSEWHEEL,
-    WM_SETREDRAW, WNDCLASS_STYLES, WNDCLASSW, WNDPROC, WS_CHILD, WS_VISIBLE, WindowFromPoint,
+    GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowRect,
+    GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
+    IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDI_APPLICATION, IsWindow, IsWindowVisible,
+    KillTimer, LoadCursorW, LoadIconW, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MSG,
+    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW,
+    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos,
+    ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_KEYDOWN, WM_KEYUP,
+    WM_MOUSEWHEEL, WM_SETREDRAW, WNDCLASS_STYLES, WNDCLASSW, WNDPROC, WS_CHILD, WS_VISIBLE,
+    WindowFromPoint,
 };
 use windows::core::{BOOL, PCWSTR};
 
@@ -1031,6 +1032,16 @@ pub fn shift_down() -> bool {
     unsafe { (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 }
 }
 
+/// 用户此刻是否按着 Ctrl（左右 Ctrl 均算）。
+pub fn ctrl_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_LCONTROL, VK_RCONTROL};
+    unsafe {
+        (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0
+            || (GetAsyncKeyState(VK_LCONTROL.0 as i32) as u16 & 0x8000) != 0
+            || (GetAsyncKeyState(VK_RCONTROL.0 as i32) as u16 & 0x8000) != 0
+    }
+}
+
 /// 修饰键此刻的状态：`(ctrl, alt, shift)`。设置页"按下新键"时用它拼 `Ctrl+X`。
 pub fn modifier_state() -> (bool, bool, bool) {
     unsafe {
@@ -1043,6 +1054,15 @@ pub fn modifier_state() -> (bool, bool, bool) {
             query(windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT),
         )
     }
+}
+
+/// 查询某个窗口所属的进程 ID（失败返回 0）。
+pub fn window_pid(hwnd: HWND) -> u32 {
+    let mut pid = 0u32;
+    unsafe {
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    pid
 }
 
 /// 异步给某个窗口投一条消息（调用方可能在别的线程上）。
@@ -1212,7 +1232,14 @@ pub fn render_to_bgra(w: i32, h: i32, draw: impl FnOnce(HDC, RECT)) -> Option<(u
     let (w, h) = (w.max(1), h.max(1));
     unsafe {
         let screen = GetDC(None);
+        if screen.0.is_null() {
+            return None;
+        }
         let mem = CreateCompatibleDC(Some(screen));
+        if mem.0.is_null() {
+            ReleaseDC(None, screen);
+            return None;
+        }
         let mut info = BITMAPINFO::default();
         info.bmiHeader.biSize = core::mem::size_of::<BITMAPINFOHEADER>() as u32;
         info.bmiHeader.biWidth = w;
@@ -1229,7 +1256,13 @@ pub fn render_to_bgra(w: i32, h: i32, draw: impl FnOnce(HDC, RECT)) -> Option<(u
             None,
             0,
         ) {
-            Ok(b) => b,
+            Ok(b) if !bits.is_null() => b,
+            Ok(b) => {
+                let _ = DeleteObject(b.into());
+                let _ = DeleteDC(mem);
+                ReleaseDC(None, screen);
+                return None;
+            }
             Err(_) => {
                 let _ = DeleteDC(mem);
                 ReleaseDC(None, screen);
@@ -1247,8 +1280,17 @@ pub fn render_to_bgra(w: i32, h: i32, draw: impl FnOnce(HDC, RECT)) -> Option<(u
             },
         );
         let _ = windows::Win32::Graphics::Gdi::GdiFlush();
-        let len = (w as usize) * (h as usize) * 4;
-        // SAFETY: DIB 段至少有 w*h*4 字节，且 GdiFlush 之后位已被 CPU 写过。
+        let Some(len) = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|n| n.checked_mul(4))
+        else {
+            SelectObject(mem, old);
+            let _ = DeleteObject(bmp.into());
+            let _ = DeleteDC(mem);
+            ReleaseDC(None, screen);
+            return None;
+        };
+        // SAFETY: DIB 段成功且 bits 非空，尺寸至少 w*h*4 字节，GdiFlush 之后位已被 CPU 写过。
         let out = std::slice::from_raw_parts(bits as *const u8, len).to_vec();
         SelectObject(mem, old);
         let _ = DeleteObject(bmp.into());

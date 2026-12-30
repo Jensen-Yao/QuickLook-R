@@ -99,8 +99,10 @@ const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
 const SW_SHOWNORMAL: i32 = 1;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 // 跟随重定向（GitHub release 资产会 302 到 objects.githubusercontent.com）。
-const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 108;
-const WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS: u32 = 0;
+// WinHTTP 常量：WINHTTP_OPTION_REDIRECT_POLICY = 88；
+// 0 = NEVER，1 = DISALLOW_HTTPS_TO_HTTP（推荐，防 HTTPS→HTTP 降级），2 = ALWAYS。
+const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
+const WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP: u32 = 1;
 
 /// 拆解后的 URL。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,20 +121,43 @@ fn split_url(url: &str) -> Result<Url, String> {
     } else {
         return Err(format!("URL 必须以 http:// 或 https:// 开头：{url}"));
     };
-    // 主体到第一个 '/' 之前是 host[:port]，之后是 path（含 query）。
-    let (authority, path) = match rest.find('/') {
+    // 主体到第一个 '/'、'?' 或 '#' 之前是 host[:port]，之后是 path（含 query/fragment）。
+    let path_start = rest.find(['/', '?', '#']);
+    let (authority, path) = match path_start {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
+    };
+    let path = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
     };
     if authority.is_empty() {
         return Err(format!("URL 缺少主机名：{url}"));
     }
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() => (
-            h.to_string(),
-            p.parse::<u16>().map_err(|_| "端口非法".to_string())?,
-        ),
-        _ => (authority.to_string(), if secure { 443 } else { 80 }),
+    let default_port = if secure { 443 } else { 80 };
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let close = after_open
+            .find(']')
+            .ok_or_else(|| format!("IPv6 主机名缺少 ']'：{url}"))?;
+        let ipv6 = &after_open[..close];
+        let rest_port = &after_open[close + 1..];
+        let port = if let Some(p) = rest_port.strip_prefix(':') {
+            p.parse::<u16>().map_err(|_| "端口非法".to_string())?
+        } else if rest_port.is_empty() {
+            default_port
+        } else {
+            return Err(format!("URL 主机部分非法：{url}"));
+        };
+        (ipv6.to_string(), port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() => (
+                h.to_string(),
+                p.parse::<u16>().map_err(|_| "端口非法".to_string())?,
+            ),
+            _ => (authority.to_string(), default_port),
+        }
     };
     if host.is_empty() {
         return Err(format!("URL 缺少主机名：{url}"));
@@ -140,7 +165,7 @@ fn split_url(url: &str) -> Result<Url, String> {
     Ok(Url {
         host,
         port,
-        path: path.to_string(),
+        path,
         secure,
     })
 }
@@ -219,13 +244,16 @@ pub fn get_string(url: &str, timeout_ms: u32) -> Result<String, String> {
                         chunk.len() as u32,
                         &mut read,
                     );
-                    if ok == 0 || read == 0 {
+                    if ok == 0 {
+                        return Err("WinHttpReadData 失败（连接中断）".to_string());
+                    }
+                    if read == 0 {
                         break;
+                    }
+                    if body.len().saturating_add(read as usize) > MAX_BODY_BYTES {
+                        return Err(format!("响应体超过上限 {MAX_BODY_BYTES} 字节"));
                     }
                     body.extend_from_slice(&chunk[..read as usize]);
-                    if body.len() >= MAX_BODY_BYTES {
-                        break;
-                    }
                 }
                 String::from_utf8(body).map_err(|e| format!("响应不是 UTF-8：{e}"))
             })();
@@ -311,13 +339,16 @@ pub fn download_to_file_with_progress(
             }
 
             let outcome = (|| -> Result<u64, String> {
-                let mut policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
-                let _ = WinHttpSetOption(
+                let mut policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+                if WinHttpSetOption(
                     req,
                     WINHTTP_OPTION_REDIRECT_POLICY,
                     &mut policy as *mut u32 as *mut c_void,
                     std::mem::size_of::<u32>() as u32,
-                );
+                ) == 0
+                {
+                    return Err("设置 WinHTTP 重定向策略失败".to_string());
+                }
                 if WinHttpSendRequest(req, std::ptr::null(), 0, std::ptr::null_mut(), 0, 0, 0) == 0
                 {
                     return Err("WinHttpSendRequest 失败".to_string());
@@ -403,12 +434,30 @@ pub fn download_to_file_with_progress(
     }
 }
 
-/// 用系统默认浏览器打开 URL。成功返回 `true`。
+/// 用系统默认浏览器打开 URL（仅允许 http/https，防恶意清单唤起任意协议或本地可执行文件）。
 pub fn open_url(url: &str) -> bool {
-    if url.trim().is_empty() {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
         return false;
     }
-    let file = to_wide(url);
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("https://") && !lower.starts_with("http://") {
+        return false;
+    }
+    shell_execute_open(trimmed)
+}
+
+/// 打开本地目录或文件（仅供程序内部可信路径使用，不接外部 URL）。
+pub fn open_local_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    shell_execute_open(trimmed)
+}
+
+fn shell_execute_open(target: &str) -> bool {
+    let file = to_wide(target);
     let op = to_wide("open");
     unsafe {
         let h = ShellExecuteW(
@@ -443,6 +492,19 @@ mod tests {
         assert_eq!(u.port, 8080);
         assert_eq!(u.path, "/a/b?x=1");
         assert!(!u.secure);
+    }
+
+    #[test]
+    fn split_with_query_without_slash_and_ipv6() {
+        let u = split_url("https://example.com?a=1&b=2").unwrap();
+        assert_eq!(u.host, "example.com");
+        assert_eq!(u.port, 443);
+        assert_eq!(u.path, "/?a=1&b=2");
+        let v = split_url("http://[::1]:8080/ping").unwrap();
+        assert_eq!(v.host, "::1");
+        assert_eq!(v.port, 8080);
+        assert_eq!(v.path, "/ping");
+        assert!(!v.secure);
     }
 
     #[test]

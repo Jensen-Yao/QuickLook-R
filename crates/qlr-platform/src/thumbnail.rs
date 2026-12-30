@@ -360,12 +360,14 @@ pub fn cached(path: &Path, size: i32) -> Option<Arc<Thumb>> {
 /// 失败也写进缓存（`None`）：卡片悬停是高频动作，一个 3 GB 的 .iso 悬上去就现解一次
 /// 谁也受不了。
 pub fn request(path: &Path, size: i32) {
+    const MAX_INFLIGHT: usize = 4;
     let key = cache_key(path, size);
     {
         let Ok(mut c) = cache().lock() else {
             return;
         };
-        if c.map.contains_key(&key) || c.inflight.contains(&key) {
+        if c.map.contains_key(&key) || c.inflight.contains(&key) || c.inflight.len() >= MAX_INFLIGHT
+        {
             return;
         }
         c.inflight.insert(key.clone());

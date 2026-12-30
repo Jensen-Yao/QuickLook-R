@@ -193,6 +193,14 @@ fn hidden_or_system(attrs: u32) -> bool {
 /// `Win32_System_Time` 里，本仓还没开这个 feature；自己算日历只要二十行，
 /// 也省得为格式化时间再加一条平台依赖（见 `docs/dev/CONVENTIONS.md`）。
 pub fn local_label(filetime: u64) -> String {
+    // 1601-01-01 → 1970-01-01 的 100 ns 数。
+    const EPOCH_DIFF: u64 = 116_444_736_000_000_000;
+    // 1970 年之前的文件时间（极少见）：不画时间，别显示成 1601 年。
+    // 必须在 `FileTimeToLocalFileTime` 之前拦截：UTC-8 这类负时区把 1601-01-01
+    // 00:00 UTC 往前后推会 unsigned underflow，换算后变成 60056 年而不是 1970 前。
+    if filetime < EPOCH_DIFF {
+        return String::new();
+    }
     let ft = FILETIME {
         dwLowDateTime: filetime as u32,
         dwHighDateTime: (filetime >> 32) as u32,
@@ -203,10 +211,7 @@ pub fn local_label(filetime: u64) -> String {
         return String::new();
     }
     let ticks = ((local.dwHighDateTime as u64) << 32) | local.dwLowDateTime as u64;
-    // 1601-01-01 → 1970-01-01 的 100 ns 数。
-    const EPOCH_DIFF: u64 = 116_444_736_000_000_000;
     let Some(secs) = ticks.checked_sub(EPOCH_DIFF).map(|t| t / 10_000_000) else {
-        // 1970 年之前的文件时间（极少见）：不画时间，别显示成 1601 年。
         return String::new();
     };
     let days = (secs / 86_400) as i64;
@@ -271,7 +276,6 @@ pub fn scan_total(root: &Path, cancel: &AtomicBool, mut tick: impl FnMut(&Totals
     }
     enum Step {
         Work(PathBuf),
-        Idle,
         Done,
     }
 
@@ -283,6 +287,7 @@ pub fn scan_total(root: &Path, cancel: &AtomicBool, mut tick: impl FnMut(&Totals
         queue: vec![root.to_path_buf()],
         in_flight: 0,
     });
+    let work_cv = Condvar::new();
     let bytes = AtomicU64::new(0);
     let files = AtomicU64::new(0);
     let dirs = AtomicU64::new(0);
@@ -309,21 +314,29 @@ pub fn scan_total(root: &Path, cancel: &AtomicBool, mut tick: impl FnMut(&Totals
                     }
                     let step = {
                         let Ok(mut w) = work.lock() else { break };
-                        match w.queue.pop() {
-                            Some(dir) => {
-                                w.in_flight += 1;
-                                Step::Work(dir)
+                        loop {
+                            if cancel.load(Ordering::Relaxed) {
+                                break Step::Done;
                             }
-                            None if w.in_flight == 0 => Step::Done,
-                            None => Step::Idle,
+                            match w.queue.pop() {
+                                Some(dir) => {
+                                    w.in_flight += 1;
+                                    break Step::Work(dir);
+                                }
+                                None if w.in_flight == 0 => break Step::Done,
+                                None => {
+                                    let Ok((guard, _)) =
+                                        work_cv.wait_timeout(w, Duration::from_millis(20))
+                                    else {
+                                        break Step::Done;
+                                    };
+                                    w = guard;
+                                }
+                            }
                         }
                     };
                     let dir = match step {
                         Step::Work(dir) => dir,
-                        Step::Idle => {
-                            std::thread::yield_now();
-                            continue;
-                        }
                         Step::Done => break,
                     };
                     let mut add = Totals::default();
@@ -348,6 +361,7 @@ pub fn scan_total(root: &Path, cancel: &AtomicBool, mut tick: impl FnMut(&Totals
                     if let Ok(mut w) = work.lock() {
                         w.in_flight -= 1;
                         w.queue.append(&mut subs);
+                        work_cv.notify_all();
                     }
                 }
                 let left = match living.lock() {
@@ -474,11 +488,30 @@ mod tests {
 
     #[test]
     fn local_label_formats_known_instant() {
-        // 2024-01-02 03:04:05 UTC → 本地 = UTC+8 → 2024/01/02 11:04。
-        // 本机时区固定 Asia/Shanghai（部署环境），DST 无关，可以硬断言。
-        let secs = 1_704_164_645u64; // 1970 起秒
+        // 不能硬编码本地时间：`FileTimeToLocalFileTime` 跟着机器时区/夏令时走
+        // （Asia/Shanghai 下同一个 UTC 时刻是 2024/01/02 11:04，America/Los_Angeles
+        // 下是 2024/01/01 19:04）。这里先用 Win32 换成本地 FILETIME，再按同一套
+        // 天数→日期规则现算期望字符串，只验证格式化与历法换算本身。
+        let secs = 1_704_164_645u64; // 2024-01-02 03:04:05 UTC，1970 起秒
         let ft = secs * 10_000_000 + 116_444_736_000_000_000;
-        assert_eq!(local_label(ft), "2024/01/02 11:04");
+        let raw = FILETIME {
+            dwLowDateTime: ft as u32,
+            dwHighDateTime: (ft >> 32) as u32,
+        };
+        let mut local = FILETIME::default();
+        unsafe { FileTimeToLocalFileTime(&raw, &mut local) }.expect("转本地时间");
+        let epoch_diff = 116_444_736_000_000_000u64;
+        let ticks = ((local.dwHighDateTime as u64) << 32) | local.dwLowDateTime as u64;
+        let local_secs = (ticks - epoch_diff) / 10_000_000;
+        let days = (local_secs / 86_400) as i64;
+        let rem = local_secs % 86_400;
+        let (y, m, d) = civil_from_days(days);
+        let expected = format!(
+            "{y:04}/{m:02}/{d:02} {:02}:{:02}",
+            rem / 3600,
+            (rem % 3600) / 60
+        );
+        assert_eq!(local_label(ft), expected);
         // 1970 之前（FILETIME 小于 epoch 差）不显示时间，但不 panic。
         assert_eq!(local_label(0), "");
     }

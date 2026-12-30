@@ -19,15 +19,26 @@ use windows::Win32::System::Ole::CF_UNICODETEXT;
 ///
 /// 失败是**非致命**的：调用方只记一条 warn，不打断预览。
 pub fn set_text(text: &str) -> bool {
-    // 空文本也允许（相当于清空），但 `CF_UNICODETEXT` 要给一个只含结尾 0 的块。
-    let mut wide: Vec<u16> = text.encode_utf16().collect();
-    wide.push(0);
+    let owner = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+    let owner_opt = (!owner.is_invalid()).then_some(owner);
+    set_text_with_owner(owner_opt, text)
+}
+
+/// 指定剪贴板归属窗口写入文本（MSDN：`OpenClipboard(NULL)` 后调 `EmptyClipboard` 会导致
+/// `SetClipboardData` 失败，传有效 HWND 才可靠）。
+pub fn set_text_for(hwnd: windows::Win32::Foundation::HWND, text: &str) -> bool {
+    let owner = (!hwnd.is_invalid()).then_some(hwnd);
+    set_text_with_owner(owner, text)
+}
+
+fn set_text_with_owner(owner: Option<windows::Win32::Foundation::HWND>, text: &str) -> bool {
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let bytes = wide.len() * std::mem::size_of::<u16>();
 
     // 打开剪贴板最多试 5 次（每次间隔 10ms）：别的程序短暂占用是常态。
     let mut opened = false;
     for _ in 0..5 {
-        if unsafe { OpenClipboard(None) }.is_ok() {
+        if unsafe { OpenClipboard(owner) }.is_ok() {
             opened = true;
             break;
         }

@@ -167,9 +167,10 @@ pub fn paint_toc_dc(
 /// "看到的行"和"点到的行"错开。
 pub fn toc_item_at(area: RECT, y: i32, first: usize) -> Option<usize> {
     let panel = toc_rect(area);
-    if y < panel.top + dpi::px(8) + toc_row_height() {
+    let row_h = toc_row_height().max(1);
+    if y < panel.top + dpi::px(8) + row_h {
         return None; // "目录"标题那一行
     }
-    let row = ((y - panel.top - dpi::px(8)) / toc_row_height() - 1).max(0) as usize;
+    let row = ((y - panel.top - dpi::px(8)) / row_h - 1).max(0) as usize;
     Some(first + row)
 }

@@ -23,7 +23,11 @@ pub fn paint_bitmap_fit(
     chrome: Option<&Chrome<'_>>,
     reserve_bar: bool,
 ) {
-    if width == 0 || height == 0 || bgra.len() < (width as usize * height as usize * 4) {
+    let need = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    if width == 0 || height == 0 || bgra.len() < need {
+        clear_paint(hwnd);
         return;
     }
     unsafe {
@@ -238,7 +242,11 @@ pub fn paint_video_full(
     pos_ms: u64,
     dur_ms: u64,
 ) {
-    if width == 0 || height == 0 || bgra.len() < (width as usize * height as usize * 4) {
+    let need = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    if width == 0 || height == 0 || bgra.len() < need {
+        clear_paint(hwnd);
         return;
     }
     unsafe {
@@ -352,7 +360,11 @@ pub fn paint_bitmap_scaled(
     bgra: &[u8],
     chrome: Option<&Chrome<'_>>,
 ) {
-    if width == 0 || height == 0 || bgra.len() < (width as usize * height as usize * 4) {
+    let need = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    if width == 0 || height == 0 || bgra.len() < need {
+        clear_paint(hwnd);
         return;
     }
     unsafe {
@@ -462,7 +474,11 @@ pub fn paint_bitmap_at(
     fill: bool,
     overlay: Option<&dyn Fn(HDC, RECT)>,
 ) {
-    if width == 0 || height == 0 || bgra.len() < (width as usize * height as usize * 4) {
+    let need = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    if width == 0 || height == 0 || bgra.len() < need {
+        clear_paint(hwnd);
         return;
     }
     unsafe {
@@ -488,6 +504,11 @@ pub fn paint_bitmap_at(
             None => rc,
         };
         let (cw, ch) = (content.right - content.left, content.bottom - content.top);
+        if cw <= 0 || ch <= 0 {
+            super::dbuf::blit_and_release(hdc, rc, buf);
+            let _ = EndPaint(hwnd, &ps);
+            return;
+        }
         let (bw, bh) = (width as i32, height as i32);
 
         // 每一维独立决策：比客户区大就裁（可平移），小就**拉伸铺满**。
@@ -505,11 +526,8 @@ pub fn paint_bitmap_at(
         // 根治手段；裁剪分支（位图大于内容区，放大后平移）两种模式都保留。
         let (dw, dx, sx, sw) = if bw > cw {
             let pan = offset_x.clamp(0, bw - cw);
-            // 坑：本函数的 DIB 是 top-down（biHeight 取负），但 StretchDIBits 的
-            // **源矩形 y 仍然从位图底部量起**。直接把"从顶部算的偏移"塞进去会取到
-            // 图像的另一端——实测表现是"放大后窗口里一片纯白"（其实画的是页面底部
-            // 的空白），平移几步才偶然露出一点字。所以这里换算成从底部量。
-            (cw, content.left, bw - cw - pan, cw)
+            // 横向源起点始终从左侧 0 量起（旧代码误抄纵向反转公式 `bw - cw - pan` 导致水平反向）。
+            (cw, content.left, pan, cw)
         } else if !fill && cw - bw > FILL_SLACK {
             // 居中 1:1：目的尺寸 = 源尺寸，不插值。
             (bw, content.left + (cw - bw) / 2, 0, bw)

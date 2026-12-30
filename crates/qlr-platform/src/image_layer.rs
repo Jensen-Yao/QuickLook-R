@@ -105,7 +105,10 @@ pub fn show(hwnd: HWND, work: RECT) -> bool {
     let w = (work.right - work.left).max(1);
     let h = (work.bottom - work.top).max(1);
     let slot_key = key(hwnd);
-    let mut g = layers().lock().unwrap();
+    let mut g = match layers().lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
     // 同一个预览窗连着换文件：复用现有的层，只清一遍画面。
     //
     // 以前这里无条件 `*g = None` 再 `Layer::new`：重开要 `D3D11CreateDevice` +
@@ -126,7 +129,9 @@ pub fn show(hwnd: HWND, work: RECT) -> bool {
         return true;
     }
     // 只替换/丢弃本窗口自己的旧层，别动别的窗口（多窗口各持一份）。
-    g.remove(&slot_key);
+    if let Some(old) = g.remove(&slot_key) {
+        old.detach();
+    }
     let started = std::time::Instant::now();
     match Layer::new(hwnd, w, h) {
         Ok(layer) => {
@@ -137,9 +142,9 @@ pub fn show(hwnd: HWND, work: RECT) -> bool {
             );
             g.insert(slot_key, layer);
             // 第一帧空画面也要提交一次，之后 set_image 才看得到。
-            let ok = clear(g.get_mut(&slot_key).unwrap());
-            if !ok {
-                g.remove(&slot_key);
+            let ok = g.get_mut(&slot_key).is_some_and(clear);
+            if !ok && let Some(bad) = g.remove(&slot_key) {
+                bad.detach();
             }
             ok
         }
@@ -150,11 +155,13 @@ pub fn show(hwnd: HWND, work: RECT) -> bool {
     }
 }
 
-/// 隐藏：丢掉这个窗口的层（下次 show 重新建）。调用方先 window::hide。
+/// 隐藏：解挂 visual 并提交后再丢掉这个窗口的层，避免 DWM 残留旧帧。
 /// 绝不动别的窗口的层（1.12.0 锁定窗共存的场景）。
 pub fn hide(hwnd: HWND) {
-    if let Ok(mut g) = layers().lock() {
-        g.remove(&key(hwnd));
+    if let Ok(mut g) = layers().lock()
+        && let Some(layer) = g.remove(&key(hwnd))
+    {
+        layer.detach();
     }
 }
 
@@ -285,7 +292,7 @@ impl Layer {
         dx: i32,
         dy: i32,
     ) -> bool {
-        let (vw, vh) = view;
+        let (vw, vh) = (view.0.max(1), view.1.max(1));
         let mut dw = (base_w as f32 * zoom).round().max(1.0) as i32;
         let mut dh = (base_h as f32 * zoom).round().max(1.0) as i32;
         let top_inset = top_inset.clamp(0, vh - 1);
@@ -351,7 +358,6 @@ impl Layer {
         ];
         let mut device = None;
         let mut context = None;
-        let mut ok = false;
         for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
             let r = unsafe {
                 D3D11CreateDevice(
@@ -367,20 +373,17 @@ impl Layer {
                 )
             };
             if r.is_ok() && device.is_some() && context.is_some() {
-                ok = true;
                 break;
             }
             device = None;
             context = None;
         }
-        if !ok {
+        let (Some(device), Some(context)) = (device, context) else {
             return Err(windows::core::Error::new(
                 windows::Win32::Foundation::E_FAIL,
                 "D3D11CreateDevice failed",
             ));
-        }
-        let device: ID3D11Device = device.unwrap();
-        let context: ID3D11DeviceContext = context.unwrap();
+        };
         let dxgi: IDXGIDevice = device.cast()?;
         let adapter = unsafe { dxgi.GetAdapter()? };
         let factory: windows::Win32::Graphics::Dxgi::IDXGIFactory2 =
@@ -662,6 +665,17 @@ impl Layer {
             Ok(())
         })();
         result.is_ok()
+    }
+}
+
+impl Layer {
+    fn detach(&self) {
+        // SAFETY: 显式解绑 visual 与 root 并 Commit，确保 DWM 不再残留最后一帧。
+        unsafe {
+            let _ = self.visual.SetContent(None::<&windows::core::IUnknown>);
+            let _ = self._target.SetRoot(None::<&IDCompositionVisual>);
+            let _ = self.dcomp.Commit();
+        }
     }
 }
 

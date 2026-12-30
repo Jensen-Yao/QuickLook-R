@@ -12,7 +12,7 @@
 use qlr_core::sheet::SheetDoc;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
-    DT_CENTER, DT_END_ELLIPSIS, DT_SINGLELINE, DT_VCENTER, GetDC, HDC, ReleaseDC,
+    DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, GetDC, HDC, ReleaseDC,
 };
 
 use super::dpi;
@@ -154,7 +154,7 @@ pub fn paint_sheet_tabs_dc(dc: HDC, area: RECT, doc: &SheetDoc, active: usize) {
             } else {
                 TAB_TEXT_RGB
             },
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
         );
     }
     // 标签栏上沿一条主线。

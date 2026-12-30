@@ -202,7 +202,14 @@ pub fn chrome_to_bgra(hwnd: HWND, chrome: &Chrome<'_>) -> Option<(u32, u32, Vec<
     let h = chrome_height().max(1);
     unsafe {
         let screen = GetDC(None);
+        if screen.0.is_null() {
+            return None;
+        }
         let mem = CreateCompatibleDC(Some(screen));
+        if mem.0.is_null() {
+            ReleaseDC(None, screen);
+            return None;
+        }
         let mut info = windows::Win32::Graphics::Gdi::BITMAPINFO::default();
         info.bmiHeader.biSize =
             core::mem::size_of::<windows::Win32::Graphics::Gdi::BITMAPINFOHEADER>() as u32;
@@ -220,7 +227,13 @@ pub fn chrome_to_bgra(hwnd: HWND, chrome: &Chrome<'_>) -> Option<(u32, u32, Vec<
             None,
             0,
         ) {
-            Ok(b) => b,
+            Ok(b) if !bits.is_null() => b,
+            Ok(b) => {
+                let _ = DeleteObject(b.into());
+                let _ = DeleteDC(mem);
+                ReleaseDC(None, screen);
+                return None;
+            }
             Err(_) => {
                 let _ = DeleteDC(mem);
                 ReleaseDC(None, screen);
@@ -239,7 +252,17 @@ pub fn chrome_to_bgra(hwnd: HWND, chrome: &Chrome<'_>) -> Option<(u32, u32, Vec<
             chrome,
         );
         let _ = windows::Win32::Graphics::Gdi::GdiFlush();
-        let len = (w as usize) * (h as usize) * 4;
+        let Some(len) = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|n| n.checked_mul(4))
+        else {
+            SelectObject(mem, old);
+            let _ = DeleteObject(bmp.into());
+            let _ = DeleteDC(mem);
+            ReleaseDC(None, screen);
+            return None;
+        };
+        // SAFETY: CreateDIBSection 成功且 bits 非空，尺寸为 w*h*4，GdiFlush 后可安全读取。
         let out = std::slice::from_raw_parts(bits as *const u8, len).to_vec();
         SelectObject(mem, old);
         let _ = DeleteObject(bmp.into());

@@ -133,6 +133,10 @@ pub fn init_com() -> bool {
 }
 
 pub fn uninit_com() {
+    // 必须先释放线程本地缓存的 COM 接口，再调 CoUninitialize；
+    // 否则 TLS 析构时会在 COM 已卸载状态下 Release（UB / 退出崩溃）。
+    SHELL_WINDOWS.with(|cell| *cell.borrow_mut() = None);
+    LAST_BROWSER.with(|cell| *cell.borrow_mut() = None);
     unsafe { CoUninitialize() };
 }
 
@@ -225,7 +229,7 @@ pub fn current_selection_for_hotkey() -> Selection {
     // 这里也用新建实例：长跑进程里缓存的 `IShellWindows` 可能已经取不到新窗口的
     // 选区（见上面的 fresh 重试），而按空格是低频路径，值得多付一次 CoCreateInstance。
     if let Some(shell_windows) = shell_windows_new() {
-        for entry in collect_browsers(&shell_windows) {
+        for entry in collect_browsers(&shell_windows).unwrap_or_default() {
             if let Some(paths) = paths_from_browser(&entry.browser)
                 && !paths.is_empty()
             {
@@ -453,9 +457,11 @@ fn root_key(hwnd: HWND) -> (isize, HWND) {
 /// `GetDisplayName` 直接 `E_INVALIDARG`（0x80070057）。
 /// 逐条 `Item(i)` + `IOleWindow::GetWindow()` 反查 HWND 才是可靠做法：
 /// 同一份诊断里 11 个 browser 全部拿到了正确路径。
-fn collect_browsers(shell_windows: &IShellWindows) -> Vec<BrowserEntry> {
+fn collect_browsers(
+    shell_windows: &IShellWindows,
+) -> Result<Vec<BrowserEntry>, windows::core::Error> {
     let mut out = Vec::new();
-    let count = unsafe { shell_windows.Count().unwrap_or(0) };
+    let count = unsafe { shell_windows.Count()? };
     for index in 0..count {
         let idx = variant_i4(index);
         let dispatch = match unsafe { shell_windows.Item(&idx) } {
@@ -489,7 +495,7 @@ fn collect_browsers(shell_windows: &IShellWindows) -> Vec<BrowserEntry> {
         .collect::<Vec<_>>()
         .join(",");
     log_debug!(SCOPE, "枚举到 {} 个 shell browser：[{list}]", out.len());
-    out
+    Ok(out)
 }
 
 /// 按 HWND 匹配一个 browser 并取它的选中项。
@@ -511,7 +517,21 @@ fn query_by_hwnd(shell_windows: &IShellWindows, target: HWND) -> Option<(Vec<Pat
         log_debug!(SCOPE, "命中缓存 browser（hwnd=0x{:X}）", target.0 as isize);
         return Some((paths, Source::Tab));
     }
-    let entries = collect_browsers(shell_windows);
+    let entries = match collect_browsers(shell_windows) {
+        Ok(list) => list,
+        Err(e) => {
+            // Explorer 重启后缓存的 `IShellWindows` 会失效（如 RPC_E_DISCONNECTED）；清缓存后重建重试一次。
+            log_debug!(
+                SCOPE,
+                "ShellWindows.Count 失败（0x{:08X}），重建缓存重试一次",
+                e.code().0
+            );
+            LAST_BROWSER.with(|cell| *cell.borrow_mut() = None);
+            SHELL_WINDOWS.with(|cell| *cell.borrow_mut() = None);
+            let fresh = shell_windows_cached()?;
+            collect_browsers(&fresh).ok()?
+        }
+    };
 
     // ① 精确命中。
     if let Some(entry) = entries.iter().find(|e| e.hwnd == target) {

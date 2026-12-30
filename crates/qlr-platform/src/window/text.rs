@@ -3,7 +3,7 @@
 //! 每块只多一行 `use super::*;`，函数体一字未改。
 
 use super::*;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::OnceLock;
 use windows::Win32::Graphics::Gdi::{CreatePen, LineTo, MoveToEx, PS_SOLID};
 
 /// 文本客户区的底色（不透明）。文本预览不再走亚克力：亚克力会把字和背景混色，
@@ -15,29 +15,85 @@ pub fn text_padding_top() -> i32 {
     dpi::cpx(16)
 }
 
-/// 运行时"文字缩放"（千分比，1000 = 100%）。**只**作用于文本/Markdown/代码/HTML 的字号与
-/// 行高，不影响图片/PDF/Office。顶栏"放大/缩小文字"按钮改的就是它。
+/// 每窗口独立的文字缩放（千分比，1000 = 100%）。**只**作用于文本/Markdown/代码/HTML 的字号与
+/// 行高，不影响图片/PDF/Office。顶栏"放大/缩小文字"及 `Ctrl+滚轮` 改的就是当前窗口的那一项。
 ///
-/// 为什么不复用 `dpi::cpx`：cpx 还被表格/目录/PPT 等共用，动它会把这些一起缩放；
-/// 用户要的是"文本类型文件里边的文字放大缩小"，所以单独留一个只给文本用的倍数。
-static TEXT_ZOOM_PERMILLE: AtomicU32 = AtomicU32::new(1000);
+/// 为什么不复用 `dpi::cpx`：cpx 还被表格/目录/PPT 等共用，动它会把这些一起缩放。
+/// 多窗口（对比模式）下每个预览窗各自记一份，通过 [`enter_text_zoom`] 切换当前绘制/测量作用域。
+static TEXT_ZOOM_MAP: OnceLock<std::sync::Mutex<std::collections::HashMap<isize, u32>>> =
+    OnceLock::new();
 
-/// 当前文字缩放（千分比）。
-pub fn text_zoom_permille() -> u32 {
-    TEXT_ZOOM_PERMILLE.load(Ordering::Relaxed)
+fn text_zoom_map() -> &'static std::sync::Mutex<std::collections::HashMap<isize, u32>> {
+    TEXT_ZOOM_MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-/// 设置文字缩放（千分比），夹到 50%–400%，并清字体缓存让下次按新字号重建。
-pub fn set_text_zoom_permille(p: u32) -> u32 {
+thread_local! {
+    /// 当前绘制/测量作用域生效的文字缩放（默认 1000 = 100%）。
+    static ACTIVE_TEXT_ZOOM: std::cell::Cell<u32> = const { std::cell::Cell::new(1000) };
+}
+
+/// [`enter_text_zoom`] 的 RAII 守卫，离开作用域时恢复先前的缩放倍数。
+pub struct TextZoomGuard(u32);
+
+impl Drop for TextZoomGuard {
+    fn drop(&mut self) {
+        ACTIVE_TEXT_ZOOM.set(self.0);
+    }
+}
+
+/// 在当前线程上临时切换到指定窗口的文字缩放倍数。
+pub fn enter_text_zoom(hwnd: HWND) -> TextZoomGuard {
+    let prev = ACTIVE_TEXT_ZOOM.get();
+    ACTIVE_TEXT_ZOOM.set(text_zoom_permille_for(hwnd));
+    TextZoomGuard(prev)
+}
+
+/// 指定窗口的文字缩放（千分比）。
+pub fn text_zoom_permille_for(hwnd: HWND) -> u32 {
+    text_zoom_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(hwnd.0 as isize)).copied())
+        .unwrap_or(1000)
+}
+
+/// 设置指定窗口的文字缩放（千分比），夹到 50%–400%。
+pub fn set_text_zoom_permille_for(hwnd: HWND, p: u32) -> u32 {
     let p = p.clamp(500, 4000);
-    TEXT_ZOOM_PERMILLE.store(p, Ordering::Relaxed);
-    fonts_invalidate();
+    if let Ok(mut m) = text_zoom_map().lock() {
+        if p == 1000 {
+            m.remove(&(hwnd.0 as isize));
+        } else {
+            m.insert(hwnd.0 as isize, p);
+        }
+    }
     p
 }
 
-/// 把像素值按当前文字缩放倍数换算（行高/字号都过它）。
+/// 销毁预览窗时清理其文字缩放记录。
+pub fn clear_text_zoom(hwnd: HWND) {
+    if let Ok(mut m) = text_zoom_map().lock() {
+        m.remove(&(hwnd.0 as isize));
+    }
+}
+
+/// 当前作用域文字缩放（千分比）。
+#[allow(dead_code)]
+pub fn text_zoom_permille() -> u32 {
+    ACTIVE_TEXT_ZOOM.get()
+}
+
+/// 设置当前作用域文字缩放（千分比），夹到 50%–400%。
+#[allow(dead_code)]
+pub fn set_text_zoom_permille(p: u32) -> u32 {
+    let p = p.clamp(500, 4000);
+    ACTIVE_TEXT_ZOOM.set(p);
+    p
+}
+
+/// 把像素值按当前作用域文字缩放倍数换算（行高/字号都过它）。
 fn zoom_px(v: i32) -> i32 {
-    (v as i64 * TEXT_ZOOM_PERMILLE.load(Ordering::Relaxed) as i64 / 1000) as i32
+    (v as i64 * ACTIVE_TEXT_ZOOM.get() as i64 / 1000) as i32
 }
 
 /// 文本行高（像素）。**必须与 `qlr-app` 的 `line_height()` 一致**：那边用它算可见行数。
@@ -249,13 +305,19 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// 取（按需创建）一个富文本字体。创建失败退回系统 GUI 字体。
+/// 富文本字体缓存上限（防止多种字号/字重组合的 HTML 持续泄漏 HFONT）。
+const RICH_FONT_LIMIT: usize = 256;
+
+/// 取（按需创建）一个富文本字体。创建失败或达上限时退回系统 GUI 字体。
 pub(crate) fn rich_font(v: Vis) -> HFONT {
     let key = (v.size_px, v.weight, v.italic, v.underline, v.mono);
     RICHFONTS.with(|cell| {
         let mut cache = cell.borrow_mut();
         if let Some((_, f)) = cache.iter().find(|(k, _)| *k == key) {
             return *f;
+        }
+        if cache.len() >= RICH_FONT_LIMIT {
+            return HFONT(unsafe { GetStockObject(DEFAULT_GUI_FONT) }.0);
         }
         let face = to_wide(if v.mono {
             "Consolas"
@@ -350,23 +412,22 @@ thread_local! {
     pub(crate) static FONTS: std::cell::RefCell<FontSet> = std::cell::RefCell::new(FontSet::default());
 }
 
+#[derive(Default)]
 pub(crate) struct FontSet {
-    fonts: [Option<HFONT>; TextStyle::COUNT],
-}
-
-impl Default for FontSet {
-    fn default() -> Self {
-        Self {
-            fonts: [None; TextStyle::COUNT],
-        }
-    }
+    /// 按 `zoom_permille` 分桶缓存字体：多窗口各用不同缩放倍数时互不驱逐、不反复重建 HFONT。
+    buckets: std::collections::HashMap<u32, [Option<HFONT>; TextStyle::COUNT]>,
 }
 
 impl FontSet {
-    /// 取（并按需创建）某个样式的字体。创建失败就退回系统 GUI 字体，绝不 panic。
+    const MAX_BUCKETS: usize = 8;
+
+    /// 取（并按需创建）当前缩放档位下某个样式的字体。创建失败就退回系统 GUI 字体，绝不 panic。
     pub(crate) fn get(&mut self, style: TextStyle) -> HFONT {
+        let zoom = ACTIVE_TEXT_ZOOM.get();
         let idx = style.as_index();
-        if let Some(font) = self.fonts[idx] {
+        if let Some(fonts) = self.buckets.get(&zoom)
+            && let Some(font) = fonts[idx]
+        {
             return font;
         }
         let font = style.create();
@@ -379,22 +440,28 @@ impl FontSet {
             // 不缓存：stock 对象不能被 DeleteObject
             return HFONT(unsafe { GetStockObject(DEFAULT_GUI_FONT) }.0);
         }
-        self.fonts[idx] = Some(font);
+        if !self.buckets.contains_key(&zoom) && self.buckets.len() >= Self::MAX_BUCKETS {
+            // 超过桶上限时整体清空再收新档位（正常最多两三个置顶窗）。
+            self.clear();
+        }
+        self.buckets.entry(zoom).or_insert([None; TextStyle::COUNT])[idx] = Some(font);
         font
     }
 
-    /// 丢掉全部缓存字体（DPI 变化时用）：不丢的话跨屏之后还在用旧像素高度的字体，
-    /// 字会"半大不小"，而且每次都新建字体但不释放 → 每跨一次屏漏 14 个 HFONT。
+    /// 丢掉全部缓存字体（DPI 变化或收起最后一个窗口时用）：防旧像素高度字体与 HFONT 泄漏。
     fn clear(&mut self) {
-        for slot in &mut self.fonts {
-            if let Some(font) = slot.take() {
-                // 只删自己 `CreateFontW` 出来的；`get()` 里失败退回 stock 的那条路径
-                // **不缓存**，所以这里不可能拿到 stock 对象（删它会失败但也不致命）。
-                unsafe {
-                    let _ = DeleteObject(font.into());
+        for fonts in self.buckets.values_mut() {
+            for slot in fonts {
+                if let Some(font) = slot.take() {
+                    // 只删自己 `CreateFontW` 出来的；`get()` 里失败退回 stock 的那条路径
+                    // **不缓存**，所以这里不可能拿到 stock 对象。
+                    unsafe {
+                        let _ = DeleteObject(font.into());
+                    }
                 }
             }
         }
+        self.buckets.clear();
     }
 }
 
@@ -682,19 +749,21 @@ pub fn paint_list_with_footer(
                     text_left += icon_size + icon_gap;
                 }
                 let label = row.name;
-                let mut rect = RECT {
-                    left: text_left,
-                    right: size_left - 8,
-                    top: y,
-                    bottom: y + list_row_height(),
-                };
-                let mut buf: Vec<u16> = label.encode_utf16().collect();
-                DrawTextW(
-                    hdc,
-                    &mut buf,
-                    &raw mut rect,
-                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
-                );
+                if !label.is_empty() {
+                    let mut rect = RECT {
+                        left: text_left,
+                        right: size_left - 8,
+                        top: y,
+                        bottom: y + list_row_height(),
+                    };
+                    let mut buf: Vec<u16> = label.encode_utf16().collect();
+                    DrawTextW(
+                        hdc,
+                        &mut buf,
+                        &raw mut rect,
+                        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+                    );
+                }
                 if !row.size.is_empty() {
                     SetTextColor(hdc, COLORREF(TextStyle::LineNumber.color()));
                     let mut sr = RECT {
@@ -733,7 +802,7 @@ pub fn paint_list_with_footer(
 
         // 底栏（文件夹视图）：一条发丝线 + 左对齐的统计文字。
         // 画在行之后、叠加层之前，这样滚动条不会盖住它，底栏也压不到行。
-        if let Some(text) = footer {
+        if let Some(text) = footer.filter(|t| !t.is_empty()) {
             let top = content.bottom - list_footer_height();
             let rule = CreateSolidBrush(COLORREF(LIST_FOOTER_RULE_RGB));
             let line = RECT {

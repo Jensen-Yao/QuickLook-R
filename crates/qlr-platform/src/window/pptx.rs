@@ -686,13 +686,13 @@ fn draw_category_labels(hdc: HDC, set: &mut FontMap, chart: &Chart, plot: &RECT,
         return;
     }
     let y = plot.bottom + 2;
-    for i in 0..n {
+    for (i, category) in chart.categories.iter().enumerate().take(n) {
         let cx = plot.left as f64 + slot * (i as f64 + 0.5);
         let lw = (slot * 0.95).max(10.0) as i32;
         draw_text_simple(
             hdc,
             set,
-            &chart.categories[i],
+            category,
             (cx - lw as f64 / 2.0) as i32,
             y,
             lw,
@@ -870,10 +870,20 @@ fn draw_pie(hdc: HDC, chart: &Chart, plot: &RECT) {
         let x1 = cx + (r as f64 * a1.cos()) as i32;
         let y1 = cy + (r as f64 * a1.sin()) as i32;
         let color = if k == 0 { ssp.color } else { chart_color(k) };
+        // Win32 Pie 在起点与终点取整重合时会画成 360° 整圆：极小扇区直接跳过，近整圆改用 Ellipse。
+        if x0 == x1 && y0 == y1 && ang < 180.0 {
+            start += ang;
+            k += 1;
+            continue;
+        }
         let brush = unsafe { CreateSolidBrush(rgb_to_colorref(color)) };
         let old = unsafe { SelectObject(hdc, brush.into()) };
         unsafe {
-            let _ = Pie(hdc, l, t, rr, b, x0, y0, x1, y1);
+            if ang >= 359.99 {
+                let _ = windows::Win32::Graphics::Gdi::Ellipse(hdc, l, t, rr, b);
+            } else {
+                let _ = Pie(hdc, l, t, rr, b, x0, y0, x1, y1);
+            }
             SelectObject(hdc, old);
             let _ = DeleteObject(brush.into());
         }

@@ -113,8 +113,8 @@ static WHEELS: AtomicU32 = AtomicU32::new(0);
 /// 其余（Word/Excel…）一律放行，让处理器自己滚。
 static WHEEL_PASS_THROUGH: AtomicBool = AtomicBool::new(false);
 
-/// 按键是否仍处于按下状态（用来滤掉自动重复）。
-static KEY_DOWN: AtomicBool = AtomicBool::new(false);
+/// 按键是否仍处于按下状态（用来滤掉自动重复）及对应键码。
+static KEY_DOWN_VK: AtomicU32 = AtomicU32::new(0);
 
 /// 预览窗是否开着。翻页键只在开着的时候才需要被观测（否则会白占钩子回调）。
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -247,51 +247,6 @@ pub fn foreground_is_shell() -> bool {
 /// 报障：桌面选中文件夹按 F2 改名，输入法**打不出字**。根因是空格键被空格热键吞了
 /// （重命名框里打空格就是空格字符）。
 ///
-/// 两级判据，从便宜到贵：
-/// 1. `GetGUIThreadInfo(0, ...)`（0 = 前台线程）看 `hwndCaret` / `GUI_CARETBLINKING`；
-/// 2. Win11 桌面的就地重命名可能是 DirectUI 自绘、拿不到 `hwndCaret`，退一步看
-///    **焦点窗口类名**（`GetGUIThreadInfo` 的 `hwndFocus`，跨线程有效；不能用
-///    `GetFocus`——它是线程亲和的，钩子线程上恒返回 NULL，等于死代码）——但只认
-///    真正的编辑框类，绝不放 `DirectUIHWND`/`SysListView32`
-///    （那两个在资源管理器里永远处于焦点，会把所有预览都禁掉）。
-///
-/// 钩子里调用，必须快且**绝不阻塞**：`GetGUIThreadInfo` 读的是内核侧共享数据，
-/// 不做 `SendMessage`；任何失败一律当"不在打字"（宁可吞键，也不能让钩子超时被摘）。
-fn foreground_is_text_entry() -> bool {
-    unsafe {
-        // 级 1：caret 是否存在于前台线程。
-        // `cbSize` 必须手填：`Default` 出来是 0，`GetGUIThreadInfo` 会直接返回失败，
-        // 而且这个失败**看起来像"前台没在打字"**，极难发现。
-        let mut gti = GUITHREADINFO {
-            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
-            ..Default::default()
-        };
-        let gti_ok = GetGUIThreadInfo(0, &mut gti).is_ok();
-        if gti_ok && !gti.hwndCaret.is_invalid() {
-            TEXT_FOCUS_LEVEL.store(1, Ordering::Relaxed);
-            return true;
-        }
-        // 级 2：焦点窗口类名（只认编辑框）。必须用 `gti.hwndFocus`：
-        // `GetFocus` 是线程亲和的（只返回挂在本线程消息队列上的焦点窗口），
-        // 钩子线程没有任何窗口，用它恒为 NULL——级 2 曾因此整体失效。
-        if gti_ok && !gti.hwndFocus.is_invalid() {
-            let mut buf = [0u16; 64];
-            let n = GetClassNameW(gti.hwndFocus, &mut buf);
-            if n > 0 {
-                let name = String::from_utf16_lossy(&buf[..n as usize]);
-                if matches!(
-                    name.as_str(),
-                    "Edit" | "RichEdit20W" | "RichEdit50W" | "RichEditD2DPT"
-                ) {
-                    TEXT_FOCUS_LEVEL.store(2, Ordering::Relaxed);
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
 /// 重放标记，放在 `KEYBDINPUT.dwExtraInfo` 里，便于以后要区分"自己发的键"。
 ///
 /// QuickLook 用 `0x514C5452`（"QLTR"），这里沿用同一个习惯值。
@@ -461,24 +416,190 @@ pub fn forward_ctrl_c() {
     }
 }
 
-/// 预览窗集合（对比模式）：驱动窗 + 所有被锁窗。滚轮/Ctrl+C/空格的前台判定要遍历它。
-/// 旧版只认单个 `PREVIEW_HWND`；这里升级成集合，`PREVIEW_HWND` 仍保留作"驱动窗"。
-static PREVIEWS: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
+/// 预览窗集合（对比模式）：无锁定长槽位，绝不在 `WH_KEYBOARD_LL`/`WH_MOUSE_LL` 回调里加锁或分配。
+const MAX_PREVIEWS: usize = 32;
+static PREVIEW_SLOTS: [AtomicIsize; MAX_PREVIEWS] = [const { AtomicIsize::new(0) }; MAX_PREVIEWS];
+static PREVIEW_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// 更新预览窗集合。
+/// 更新预览窗集合（UI 线程调用，回调无锁读取）。
 pub fn set_previews(list: &[HWND]) {
-    if let Ok(mut guard) = PREVIEWS.lock() {
-        *guard = list.iter().map(|h| h.0 as isize).collect();
+    let n = list.len().min(MAX_PREVIEWS);
+    for (slot, h) in PREVIEW_SLOTS.iter().zip(list.iter().take(n)) {
+        slot.store(h.0 as isize, Ordering::Relaxed);
     }
+    for slot in &PREVIEW_SLOTS[n..] {
+        slot.store(0, Ordering::Relaxed);
+    }
+    PREVIEW_COUNT.store(n, Ordering::Release);
+}
+
+fn preview_contains(target: isize) -> bool {
+    if target == 0 {
+        return false;
+    }
+    let n = PREVIEW_COUNT.load(Ordering::Acquire).min(MAX_PREVIEWS);
+    if n > 0 {
+        for slot in &PREVIEW_SLOTS[..n] {
+            if slot.load(Ordering::Relaxed) == target {
+                return true;
+            }
+        }
+        return false;
+    }
+    PREVIEW_HWND.load(Ordering::Relaxed) == target
 }
 
 fn preview_ids() -> Vec<isize> {
-    let ids = PREVIEWS.lock().map(|g| g.clone()).unwrap_or_default();
-    if !ids.is_empty() {
-        return ids;
+    let n = PREVIEW_COUNT.load(Ordering::Acquire).min(MAX_PREVIEWS);
+    let mut ids = Vec::with_capacity(n.max(1));
+    for slot in &PREVIEW_SLOTS[..n] {
+        let id = slot.load(Ordering::Relaxed);
+        if id != 0 {
+            ids.push(id);
+        }
     }
-    let one = PREVIEW_HWND.load(Ordering::Relaxed);
-    if one != 0 { vec![one] } else { Vec::new() }
+    if ids.is_empty() {
+        let one = PREVIEW_HWND.load(Ordering::Relaxed);
+        if one != 0 {
+            ids.push(one);
+        }
+    }
+    ids
+}
+
+/// 回调专用的零分配 shell 类名判断：直接比较 UTF-16 栈缓冲与 ASCII 白名单。
+fn foreground_is_shell_class_fast() -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() {
+            return false;
+        }
+        let mut buf = [0u16; 128];
+        let len = GetClassNameW(fg, &mut buf);
+        if len <= 0 {
+            return false;
+        }
+        let slice = &buf[..len as usize];
+        // 去掉两端空白
+        let start = slice
+            .iter()
+            .position(|&c| c != b' ' as u16 && c != b'\t' as u16)
+            .unwrap_or(slice.len());
+        let end = slice
+            .iter()
+            .rposition(|&c| c != b' ' as u16 && c != b'\t' as u16)
+            .map(|i| i + 1)
+            .unwrap_or(start);
+        let trimmed = &slice[start..end];
+        if trimmed.is_empty() {
+            return false;
+        }
+        SHELL_CLASSES
+            .iter()
+            .any(|allowed| utf16_eq_ascii_ci(trimmed, allowed))
+    }
+}
+
+fn utf16_eq_ascii_ci(wide: &[u16], ascii: &str) -> bool {
+    let bytes = ascii.as_bytes();
+    if wide.len() != bytes.len() {
+        return false;
+    }
+    wide.iter()
+        .zip(bytes)
+        .all(|(&w, &b)| w <= 0x7F && (w as u8).eq_ignore_ascii_case(&b))
+}
+
+/// 光标此刻是否落在**任一**预览窗里（无锁无分配，供钩子回调使用）。
+fn cursor_over_preview_fast() -> bool {
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_err() {
+            return false;
+        }
+        let n = PREVIEW_COUNT.load(Ordering::Acquire).min(MAX_PREVIEWS);
+        if n > 0 {
+            for slot in &PREVIEW_SLOTS[..n] {
+                let id = slot.load(Ordering::Relaxed);
+                if id != 0 && point_in_visible_hwnd(pt, id) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        let one = PREVIEW_HWND.load(Ordering::Relaxed);
+        one != 0 && point_in_visible_hwnd(pt, one)
+    }
+}
+
+unsafe fn point_in_visible_hwnd(pt: POINT, id: isize) -> bool {
+    let hwnd = HWND(id as *mut core::ffi::c_void);
+    if !unsafe { IsWindowVisible(hwnd).as_bool() } {
+        return false;
+    }
+    let mut rect = windows::Win32::Foundation::RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+        return false;
+    }
+    pt.x >= rect.left && pt.x < rect.right && pt.y >= rect.top && pt.y < rect.bottom
+}
+
+/// 前台窗口是否属于任一预览窗（无锁无分配，供钩子回调使用）。
+fn foreground_belongs_to_preview_fast() -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() {
+            return false;
+        }
+        let mut root = fg;
+        for _ in 0..8 {
+            match GetAncestor(root, GA_ROOT) {
+                parent if !parent.is_invalid() => {
+                    if preview_contains(parent.0 as isize) {
+                        return true;
+                    }
+                    if parent == root {
+                        break;
+                    }
+                    root = parent;
+                }
+                _ => break,
+            }
+        }
+        preview_contains(root.0 as isize)
+    }
+}
+
+/// 回调专用的零分配文本输入焦点判断（两级判据：先看 `hwndCaret`，再看 `hwndFocus` 是否为编辑框类；
+/// `GetGUIThreadInfo` 读共享数据不做 `SendMessage`，失败一律当"不在打字"）。
+fn foreground_is_text_entry_fast() -> bool {
+    unsafe {
+        let mut gti = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        let gti_ok = GetGUIThreadInfo(0, &mut gti).is_ok();
+        if gti_ok && !gti.hwndCaret.is_invalid() {
+            TEXT_FOCUS_LEVEL.store(1, Ordering::Relaxed);
+            return true;
+        }
+        if gti_ok && !gti.hwndFocus.is_invalid() {
+            let mut buf = [0u16; 64];
+            let n = GetClassNameW(gti.hwndFocus, &mut buf);
+            if n > 0 {
+                let s = &buf[..n as usize];
+                if utf16_eq_ascii_ci(s, "Edit")
+                    || utf16_eq_ascii_ci(s, "RichEdit20W")
+                    || utf16_eq_ascii_ci(s, "RichEdit50W")
+                    || utf16_eq_ascii_ci(s, "RichEditD2DPT")
+                {
+                    TEXT_FOCUS_LEVEL.store(2, Ordering::Relaxed);
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// 光标此刻是否落在**任一**预览窗里（1.9.4；对比模式扩展为窗口集合）。
@@ -592,7 +713,7 @@ pub fn start(notify: HWND, notify_msg: u32) -> windows::core::Result<HotkeyGuard
     }
     NOTIFY_HWND.store(notify.0 as isize, Ordering::SeqCst);
     NOTIFY_MSG.store(notify_msg, Ordering::SeqCst);
-    KEY_DOWN.store(false, Ordering::SeqCst);
+    KEY_DOWN_VK.store(0, Ordering::SeqCst);
 
     let stop = unsafe {
         CreateEventW(None, true, false, None).map_err(|e| windows::core::Error::from(e.code()))?
@@ -747,28 +868,17 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
             return CallNextHookEx(None, code, wparam, lparam);
         }
 
-        let preview = PREVIEW_HWND.load(Ordering::Relaxed);
-        if preview == 0 {
-            return CallNextHookEx(None, code, wparam, lparam);
-        }
-        let hwnd = HWND(preview as *mut core::ffi::c_void);
-        if !IsWindowVisible(hwnd).as_bool() {
-            return CallNextHookEx(None, code, wparam, lparam);
-        }
-        let mut rect = windows::Win32::Foundation::RECT::default();
-        if GetWindowRect(hwnd, &mut rect).is_err() {
-            return CallNextHookEx(None, code, wparam, lparam);
-        }
+        // 多窗口（对比模式）：匹配光标下实际命中的根窗口是否属于任一可见预览窗（含被锁窗）。
         let pt: POINT = info.pt;
-        if pt.x < rect.left || pt.x >= rect.right || pt.y < rect.top || pt.y >= rect.bottom {
+        let hit = WindowFromPoint(pt);
+        if hit.0.is_null() {
             return CallNextHookEx(None, code, wparam, lparam);
         }
-        // 1.15.13 test：矩形命中还不是"光标真的在预览窗上"。设置窗口浮在预览窗上面时，
-        // 鼠标点落在设置窗里，但它的坐标仍落在下层预览窗的 GetWindowRect 里 → 以前会
-        // 被这里拦下投给图片缩放，设置列表根本不滚（用户反馈的滚轮穿透）。
-        // 用鼠标点实际命中的窗口（取根窗）确认它就是这个预览窗。
-        let hit = WindowFromPoint(pt);
-        if hit.0.is_null() || GetAncestor(hit, GA_ROOT) != hwnd {
+        let root = GetAncestor(hit, GA_ROOT);
+        if root.is_invalid()
+            || !IsWindowVisible(root).as_bool()
+            || !preview_contains(root.0 as isize)
+        {
             return CallNextHookEx(None, code, wparam, lparam);
         }
 
@@ -903,10 +1013,11 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
         let info = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
         let vk = info.vkCode as u16;
 
-        // 松开：清"按下"标记（自动重复判定依赖它），按键本身放行。
+        // 松开：只清对应键的"按下"标记（松开 Shift 等无关键不应重置空格/播放键状态）。
         if message == WM_KEYUP || message == WM_SYSKEYUP {
-            KEY_DOWN.store(false, Ordering::Relaxed);
-            MEDIA_DOWN.store(0, Ordering::Relaxed);
+            let _ =
+                KEY_DOWN_VK.compare_exchange(vk as u32, 0, Ordering::Relaxed, Ordering::Relaxed);
+            let _ = MEDIA_DOWN.compare_exchange(vk as u32, 0, Ordering::Relaxed, Ordering::Relaxed);
             return CallNextHookEx(None, code, wparam, lparam);
         }
         if message != WM_KEYDOWN && message != WM_SYSKEYDOWN {
@@ -941,22 +1052,22 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
             && MEDIA_KEYS.load(Ordering::Relaxed)
             && (is_toggle_media_key(vk) || is_nav_media_key(vk))
         {
-            let ours = foreground_is_ours() || foreground_belongs_to_preview();
-            let cursor = cursor_over_preview();
-            let shell = foreground_class().is_some_and(|class| is_shell_class(&class));
-            // 播放键（空格/P/方向键）在"前台是资源管理器"时也要生效：预览窗不是焦点窗，
-            // 用户点开视频后光标往往还在资源管理器上；此前方向键只允许 ours/cursor，
-            // 于是"快捷键后退失效"（用户反馈 m06972）。MEDIA_KEYS 只在音视频预览开着时为真，
-            // 不会影响普通的资源管理器方向键。
-            let allowed = ours || cursor || shell;
-            if allowed && !foreground_is_text_entry() {
-                // 长按只触发一次（自动重复会让学生一次跳一大段），重复直接吞掉。
-                if MEDIA_DOWN.swap(vk as u32, Ordering::Relaxed) == vk as u32 {
-                    return LRESULT(1);
-                }
-                if post_action(NOTIFY_MSG.load(Ordering::Relaxed), vk, GetTickCount()) {
-                    SWALLOWED.fetch_add(1, Ordering::Relaxed);
-                    return LRESULT(1);
+            let (ctrl, alt, shift) = modifiers_down();
+            // 不抢 Ctrl+Space（输入法）、Alt+Space（系统菜单）、Ctrl+P、Shift+方向键等组合键。
+            if !ctrl && !alt && !shift {
+                let ours = foreground_is_ours() || foreground_belongs_to_preview_fast();
+                let cursor = cursor_over_preview_fast();
+                let shell = foreground_is_shell_class_fast();
+                let allowed = ours || cursor || shell;
+                if allowed && !foreground_is_text_entry_fast() {
+                    // 长按只触发一次（自动重复会让学生一次跳一大段），重复直接吞掉。
+                    if MEDIA_DOWN.swap(vk as u32, Ordering::Relaxed) == vk as u32 {
+                        return LRESULT(1);
+                    }
+                    if post_action(NOTIFY_MSG.load(Ordering::Relaxed), vk, GetTickCount()) {
+                        SWALLOWED.fetch_add(1, Ordering::Relaxed);
+                        return LRESULT(1);
+                    }
                 }
             }
         }
@@ -965,13 +1076,13 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
         // 这是"绝不抢别人的空格"的唯一保障：记事本里的空格必须还是空格。
         if action_hits(Action::Toggle, vk) {
             // 自动重复：不重复触发预览，也不吞（长按语义交给系统）。
-            if KEY_DOWN.swap(true, Ordering::Relaxed) {
+            if KEY_DOWN_VK.swap(vk as u32, Ordering::Relaxed) == vk as u32 {
                 return CallNextHookEx(None, code, wparam, lparam);
             }
-            let ours = foreground_is_ours() || foreground_belongs_to_preview();
-            let shell = foreground_class().is_some_and(|class| is_shell_class(&class));
+            let ours = foreground_is_ours() || foreground_belongs_to_preview_fast();
+            let shell = foreground_is_shell_class_fast();
             // 1.9.4：预览窗是 NOACTIVATE，拿不到前台；光标在预览上也视为"在用预览"。
-            if !(ours || shell || cursor_over_preview()) {
+            if !(ours || shell || cursor_over_preview_fast()) {
                 PASSED_OTHER_CLASS.fetch_add(1, Ordering::Relaxed);
                 return CallNextHookEx(None, code, wparam, lparam);
             }
@@ -979,7 +1090,7 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
             // 报障场景：桌面上按 F2 给文件夹改名，空格被我们吞掉 → 输入法打不出字。
             // 只在 shell 场景检查（我们自己的窗口里没有"别人的编辑框"），
             // 这样多出来的两次轻量 API 调用只在真正需要时发生。
-            if shell && foreground_is_text_entry() {
+            if shell && foreground_is_text_entry_fast() {
                 PASSED_TEXT_FOCUS.fetch_add(1, Ordering::Relaxed);
                 return CallNextHookEx(None, code, wparam, lparam);
             }
@@ -998,8 +1109,9 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
         // ---- 关闭预览：吞键（否则别的程序里的 Esc 会被我们吃掉，所以看前台类）----
         if action_hits(Action::Close, vk) {
             let allowed = foreground_is_ours()
-                || foreground_class().is_some_and(|class| is_shell_class(&class));
-            if allowed {
+                || foreground_belongs_to_preview_fast()
+                || foreground_is_shell_class_fast();
+            if allowed && !foreground_is_text_entry_fast() {
                 let msg = ESCAPE_MSG.load(Ordering::Relaxed);
                 if msg != 0 && post_action(msg, vk, GetTickCount()) {
                     SWALLOWED.fetch_add(1, Ordering::Relaxed);
@@ -1015,10 +1127,10 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
         // 只有前台是我们、或前台是资源管理器（预览浮在它上面）时才吞。
         if action_hits(Action::Copy, vk) {
             let allowed = foreground_is_ours()
-                || foreground_class().is_some_and(|class| is_shell_class(&class))
+                || foreground_is_shell_class_fast()
                 // 1.9.4：预览窗永远不是前台，光标在预览上就说明用户在看它。
-                || cursor_over_preview();
-            if allowed {
+                || cursor_over_preview_fast();
+            if allowed && !foreground_is_text_entry_fast() {
                 let msg = NOTIFY_MSG.load(Ordering::Relaxed);
                 if msg != 0 && post_action(msg, vk, GetTickCount()) {
                     SWALLOWED.fetch_add(1, Ordering::Relaxed);

@@ -358,7 +358,7 @@ fn feed_loop(
                 None => eof = true,
             }
         }
-        let can = pending.len().min(need);
+        let can = (pending.len().min(need) / block) * block;
         let frames = (can / block) as u32;
 
         let ptr = match unsafe { render.GetBuffer(avail) } {
@@ -379,7 +379,7 @@ fn feed_loop(
         }
         unsafe { render.ReleaseBuffer(avail, 0).ok() };
         pending.drain(..can);
-        submitted_frames += avail as u64;
+        submitted_frames += frames as u64;
 
         // 已播 = 已提交 - 还在缓冲里的。
         let pad2 = unsafe { client.GetCurrentPadding() }.unwrap_or(0);

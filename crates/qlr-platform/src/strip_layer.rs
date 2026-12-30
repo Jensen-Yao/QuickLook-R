@@ -21,6 +21,7 @@
 //! 建不起来（旧显卡 / DComp 不可用）时直接返回 false，所有调用点回退到原来的 GDI 绘制，
 //! 不会出现"顶栏没人画"的空窗。
 
+use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 use std::sync::{Mutex, OnceLock};
 
@@ -78,6 +79,8 @@ struct Strip {
     swap_size: (u32, u32),
     /// 内容有没有挂到 visual 上：第一帧纹理到位之前不挂，免得先闪一条空的。
     attached: bool,
+    /// 是否被 `hide()` 收起：收起期间 `present_at` 不能把变换矩阵复位回屏幕内。
+    hidden: bool,
 }
 
 struct Layer {
@@ -100,15 +103,22 @@ struct Layer {
 // COM 接口不是 Send；这一层只在 UI 线程上用（与 `image_layer` 同一约定）。
 unsafe impl Send for Layer {}
 
-static LAYER: OnceLock<Mutex<Option<Layer>>> = OnceLock::new();
+static LAYER: OnceLock<Mutex<HashMap<isize, Layer>>> = OnceLock::new();
 
-fn slot() -> &'static Mutex<Option<Layer>> {
-    LAYER.get_or_init(|| Mutex::new(None))
+fn slot() -> &'static Mutex<HashMap<isize, Layer>> {
+    LAYER.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// 当前是不是走在浮层通道（调用点据此决定要不要再走 GDI 那套）。
-pub fn is_active() -> bool {
-    slot().lock().map(|g| g.is_some()).unwrap_or(false)
+fn hwnd_key(hwnd: HWND) -> isize {
+    hwnd.0 as isize
+}
+
+/// 当前窗口是不是走在浮层通道（调用点据此决定要不要再走 GDI 那套）。
+pub fn is_active(hwnd: HWND) -> bool {
+    slot()
+        .lock()
+        .map(|g| g.contains_key(&hwnd_key(hwnd)))
+        .unwrap_or(false)
 }
 
 /// 建层并把两条 visual 挂到一个以 preview 窗口为宿主的目标上。
@@ -118,22 +128,23 @@ pub fn is_active() -> bool {
 pub fn show(hwnd: HWND, top_h: i32, bottom_h: i32) -> bool {
     let top_h = top_h.max(0);
     let bottom_h = bottom_h.max(0);
-    let mut g = slot().lock().unwrap();
+    let key = hwnd_key(hwnd);
+    let mut g = match slot().lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
     // 同一个预览窗连着换文件：复用已经建好的设备与交换链，只同步两条的高度
     // （重建要重开 D3D11 设备，视频开窗会明显变慢）。
-    if let Some(layer) = g.as_mut() {
-        if layer.hwnd == hwnd {
-            layer.top_h = top_h;
-            layer.bottom_h = bottom_h;
-            layer.top.resize_height(top_h.max(1) as u32);
-            layer.bottom.resize_height(bottom_h.max(1) as u32);
-            return true;
-        }
+    if let Some(layer) = g.get_mut(&key) {
+        layer.top_h = top_h;
+        layer.bottom_h = bottom_h;
+        layer.top.resize_height(top_h.max(1) as u32);
+        layer.bottom.resize_height(bottom_h.max(1) as u32);
+        return true;
     }
-    *g = None;
     match Layer::new(hwnd, top_h, bottom_h) {
         Ok(layer) => {
-            *g = Some(layer);
+            g.insert(key, layer);
             true
         }
         Err(e) => {
@@ -143,8 +154,8 @@ pub fn show(hwnd: HWND, top_h: i32, bottom_h: i32) -> bool {
     }
 }
 
-/// 丢掉整层（关窗 / 换文件时调用）。
-pub fn hide() {
+/// 丢掉指定窗口的浮层（关窗 / 换文件时调用）。
+pub fn hide(hwnd: HWND) {
     let mut g = match slot().lock() {
         Ok(g) => g,
         Err(_) => return,
@@ -152,24 +163,28 @@ pub fn hide() {
     // 直接把 Rust 句柄丢掉是不够的：已经 Commit 过的 visual 仍然留在合成树里，
     // DWM 会一直把它画在窗口上——"视频切图片，进度条留在图片上"就是这么来的。
     // 必须显式解挂内容并 Commit 一次。
-    if let Some(layer) = g.as_ref() {
+    if let Some(layer) = g.remove(&hwnd_key(hwnd)) {
         layer.detach();
     }
-    *g = None;
 }
 
 /// 换顶栏纹理（宽度变了才需要重做，`None` 表示顶栏收起）。
-pub fn set_top(w: u32, h: u32, bgra: &[u8]) -> bool {
-    with_strip(|l| (l.top_h, &mut l.top), |strip| strip.upload(w, h, bgra)).unwrap_or(false)
+pub fn set_top(hwnd: HWND, w: u32, h: u32, bgra: &[u8]) -> bool {
+    with_strip(
+        hwnd,
+        |l| (l.top_h, &mut l.top),
+        |strip| strip.upload(w, h, bgra),
+    )
+    .unwrap_or(false)
 }
 
 /// 顶栏收起：把这一条藏起来（不销毁交换链，展开时还能复用）。
-pub fn clear_top() -> bool {
+pub fn clear_top(hwnd: HWND) -> bool {
     let mut g = match slot().lock() {
         Ok(g) => g,
         Err(_) => return false,
     };
-    let Some(layer) = g.as_mut() else {
+    let Some(layer) = g.get_mut(&hwnd_key(hwnd)) else {
         return false;
     };
     layer.top.hide();
@@ -177,8 +192,9 @@ pub fn clear_top() -> bool {
 }
 
 /// 换底部进度条纹理（进度每 ~50ms 一次）。
-pub fn set_bottom(w: u32, h: u32, bgra: &[u8]) -> bool {
+pub fn set_bottom(hwnd: HWND, w: u32, h: u32, bgra: &[u8]) -> bool {
     with_strip(
+        hwnd,
         |l| (l.bottom_h, &mut l.bottom),
         |strip| strip.upload(w, h, bgra),
     )
@@ -190,12 +206,12 @@ pub fn set_bottom(w: u32, h: u32, bgra: &[u8]) -> bool {
 /// 为什么需要挂起：同一个预览窗连着换视频时窗口几何会变，而旧浮层（旧标题、旧进度条）
 /// 还停在新窗口上——用户看到的就是"多出来一条进度条/旧标题"。挂起期间 `present_at`
 /// 是空操作，播放中的 `tick` 也不会把旧位置的那一条又贴回去。
-pub fn suspend() -> bool {
+pub fn suspend(hwnd: HWND) -> bool {
     let mut g = match slot().lock() {
         Ok(g) => g,
         Err(_) => return false,
     };
-    let Some(layer) = g.as_mut() else {
+    let Some(layer) = g.get_mut(&hwnd_key(hwnd)) else {
         return false;
     };
     layer.suspended = true;
@@ -206,9 +222,9 @@ pub fn suspend() -> bool {
 }
 
 /// 新纹理已就位：解除挂起，下次 `present_at` 正常上屏。
-pub fn resume() {
+pub fn resume(hwnd: HWND) {
     if let Ok(mut g) = slot().lock() {
-        if let Some(layer) = g.as_mut() {
+        if let Some(layer) = g.get_mut(&hwnd_key(hwnd)) {
             if layer.suspended {
                 layer.suspended = false;
                 qlr_core::log_debug!("strip_layer", "浮层解除挂起");
@@ -218,12 +234,13 @@ pub fn resume() {
 }
 
 /// 按当前客户区提交一次。
-pub fn present() -> bool {
+#[allow(dead_code)]
+pub fn present(hwnd: HWND) -> bool {
     let mut g = match slot().lock() {
         Ok(g) => g,
         Err(_) => return false,
     };
-    let Some(layer) = g.as_mut() else {
+    let Some(layer) = g.get_mut(&hwnd_key(hwnd)) else {
         return false;
     };
     let view = layer.client_size();
@@ -231,23 +248,24 @@ pub fn present() -> bool {
 }
 
 /// 按**调用方给的视口**提交一次（缩放时用：先按目标几何上去，再改窗口尺寸）。
-pub fn present_at(view: (i32, i32)) -> bool {
+pub fn present_at(hwnd: HWND, view: (i32, i32)) -> bool {
     let mut g = match slot().lock() {
         Ok(g) => g,
         Err(_) => return false,
     };
-    let Some(layer) = g.as_mut() else {
+    let Some(layer) = g.get_mut(&hwnd_key(hwnd)) else {
         return false;
     };
     layer.present_at(view)
 }
 
 fn with_strip(
+    hwnd: HWND,
     pick: impl FnOnce(&mut Layer) -> (i32, &mut Strip),
     f: impl FnOnce(&mut Strip) -> Result<()>,
 ) -> Option<bool> {
     let mut g = slot().lock().ok()?;
-    let layer = g.as_mut()?;
+    let layer = g.get_mut(&hwnd_key(hwnd))?;
     let (_, strip) = pick(layer);
     let ok = match f(strip) {
         Ok(()) => true,
@@ -352,12 +370,12 @@ impl Layer {
         // 顶栏贴在最上；进度条贴着客户区底边。窗口比两条还矮时也别画到窗口外。
         let top_y = 0.0f32;
         let bottom_y = (vh - bottom_h).max(0) as f32;
-        let ok_top = if self.top.attached && top_h > 0 && vh > 0 {
+        let ok_top = if self.top.attached && !self.top.hidden && top_h > 0 && vh > 0 {
             self.top.present(vw, top_y)
         } else {
             true
         };
-        let ok_bottom = if self.bottom.attached && bottom_h > 0 && vh > 0 {
+        let ok_bottom = if self.bottom.attached && !self.bottom.hidden && bottom_h > 0 && vh > 0 {
             self.bottom.present(vw, bottom_y)
         } else {
             true
@@ -449,11 +467,13 @@ impl Strip {
             bmp_size: (0, 0),
             swap_size: (width.max(1), height.max(1)),
             attached: false,
+            hidden: false,
         })
     }
 
     fn upload(&mut self, w: u32, h: u32, bgra: &[u8]) -> Result<()> {
-        if w == 0 || h == 0 || bgra.len() < (w as usize * h as usize * 4) {
+        let need = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        if w == 0 || h == 0 || bgra.len() < need {
             return Ok(());
         }
         let props = D2D1_BITMAP_PROPERTIES1 {
@@ -482,6 +502,7 @@ impl Strip {
         };
         self.bmp = Some(bmp);
         self.bmp_size = (w, h);
+        self.hidden = false;
         self.attach();
         Ok(())
     }
@@ -499,6 +520,7 @@ impl Strip {
     }
 
     fn hide(&mut self) {
+        self.hidden = true;
         // 移到窗口上方之外：比 SetContent(None) 省一次重建，展开时直接 present 回来。
         let m = Matrix3x2 {
             M11: 1.0,
@@ -534,12 +556,14 @@ impl Strip {
             }
         }
         self.swap_size.1 = h;
-        self.rebind_target();
-        // SAFETY: 内容尺寸变了，visual 要重新认一次内容。
-        unsafe {
-            let _ = self.visual.SetContent(&self.swap);
+        if self.rebind_target() && self.bmp.is_some() {
+            // SAFETY: 内容尺寸变了且已有纹理，visual 重新认一次内容。
+            if unsafe { self.visual.SetContent(&self.swap) }.is_ok() {
+                self.attached = true;
+            }
+        } else {
+            self.attached = false;
         }
-        self.attached = true;
     }
 
     fn ensure_width(&mut self, need: i32) -> bool {
