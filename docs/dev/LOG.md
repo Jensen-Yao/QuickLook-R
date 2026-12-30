@@ -5357,9 +5357,9 @@ PDF 多页连续滚动与图片贴图原先把 `FillRect(白) + StretchDIBits` �
 - `cargo fmt --all -- --check` 零输出；`cargo clippy --all-targets -- -D warnings` 零输出（首次 `present_at` 8 参 → `too_many_arguments`，加 `#[allow(clippy::too_many_arguments)]`）；`cargo test --workspace` **550 passed / 0 failed / 18 ignored**；`verify-layers.ps1` **19 PASS**；`verify-docx.ps1` **29 PASS**、`verify-pptx.ps1` **30 PASS**、`verify-sheet.ps1` **15 PASS**；`smoke.ps1` **16 PASS / 1 FAIL**（同一已知 agent 会话环境坑）。
 - `cargo build --release` → `qlrust.exe` 4,561,920 字节。
 
-## 2026-12-29 · 1.15.18 准备：窗口比例 / docx 同行图文 / Ctrl+滚轮缩放 / 全仓审计四轮修复（未提交、未打 tag）
+## 2026-12-29 · 1.15.18 准备：窗口比例 / docx 同行图文 / Ctrl+滚轮缩放 / 全仓审计四轮修复
 
-> 承接用户反馈（横图/PDF 仍开竖窗、docx 同页双图拆两页、`Ctrl+滚轮`缩放）与全仓 bug 审计（方案 C：维持纯原生 Win32，不引入 CPUI）。本轮改动尚在工作区（未 commit、未 bump `Cargo.toml`/`qlrust.rc`/`README.md` 版本号，等待确认发版并配置 Git 身份）。
+> 承接用户反馈（横图/PDF 仍开竖窗、docx 同页双图拆两页、`Ctrl+滚轮`缩放）与全仓 bug 审计（方案 C：维持纯原生 Win32，不引入 CPUI）。本轮改动当时尚在工作区（未 commit、未 bump 版本号）；2026-12-30 完成 1.15.18 提交、打包与安装，详见下一条。
 
 ### 做了什么（累计 64 个文件）
 
@@ -5378,3 +5378,27 @@ PDF 多页连续滚动与图片贴图原先把 `FillRect(白) + StretchDIBits` �
 - `scripts/verify-prod-panics.ps1` → **3 PASS / 0 FAIL**（生产 `unwrap=17 <= 18`、`expect=1`、`panic=1`）
 - `scripts/verify-unsafe-safety.ps1` → **2 PASS / 0 FAIL**（未注释=0）
 - `scripts/collect-diag.ps1` PS 5.1 解析错误 `12 -> 0`；`scripts/uninstall.ps1` 解析错误 `0`
+
+## 2026-12-30 · 1.15.18 发布：版本号同步 / 12 个本地提交 / 回归 558 / 打包并覆盖安装
+
+### 做了什么
+
+- 将 2026-12-29 的 68 个未提交文件按模块拆为 9 个本地提交（core `1e17029`、render `a5951c9`、platform `0e03ca2`、app `4d9e859`、plugins `71f838f`、scripts `3d1b537`、docs `8a01c66`、版本号 `eebe38e`、Cargo.lock `3d451fd`），工作区恢复干净。
+- 三处版本号 1.15.17 → **1.15.18**（`Cargo.toml` / `qlrust.rc` 四份 / `README.md`）+ `CHANGELOG.md` 新条目；README 插件数按 `pack.ps1` 实际产物改为 6 个；`Cargo.lock` 12 个 workspace crate 跟随。
+- 新增修复：`folder::local_label` 在负时区（如 UTC-8）把 1970 年前的 FILETIME 经 `FileTimeToLocalFileTime` 下溢成 60056 年 → 转换前拦截；对应单测改为时区无关（不硬编码 Asia/Shanghai）。
+- PowerShell 5.1 兼容（本机无 pwsh 7）：`pack.ps1` 的 `SHA256SUMS` 从 `utf8NoBOM` 改 ASCII、补 UTF-8 BOM；`verify-docsync.ps1` 读取 README 加 `-Encoding UTF8`；`verify-layers` / `verify-prod-panics` / `verify-unsafe-safety` 补 BOM（提交 `b4e72e0` / `340d13e` / `7ad425e`）。
+- 用 MinGW `windres` 把 `qlrust.rc` 编成 COFF 资源对象并以 `RUSTFLAGS=-C link-arg=…` 重新链接（本机缺 Windows SDK 的 `rc.exe`，build.rs 会跳过资源）。
+
+### 验证
+
+- `cargo fmt --all -- --check` → 退出码 `0`；`cargo clippy --all-targets -- -D warnings` → 退出码 `0`（仅 build.rs 的 rc.exe 跳过 warning）
+- `$env:TEMP="$PWD\target\test-temp"; cargo test --workspace --no-fail-fast` → **558 passed / 0 failed / 18 ignored**（基线首次跑时 `folder::local_label_formats_known_instant` 因硬编码 UTC+8 在 UTC-8 失败，改时区无关后通过）
+- `verify-docsync.ps1` **8 PASS / 0 FAIL**、`verify-layers.ps1` **19 PASS / 0 FAIL**、`verify-prod-panics.ps1` **3 PASS / 0 FAIL**（unwrap=17 ≤ 18、expect=1、panic=1）、`verify-unsafe-safety.ps1` **2 PASS / 0 FAIL**
+- 打包：`dist\qlrust-1.15.18-win64.zip` **21,500,754 字节**，SHA256 `4c56f202bb50e9099787a445e7a40446620140c7fd8410de5ae696e1cb57131a`；`qlrust.exe` **4,570,624 字节**（版本资源实测 **1.15.18.0**）；6 个插件 + `pdfium.dll` + `libmpv-2.dll` + `libgcc_s_seh-1.dll` + `libwinpthread-1.dll` + `portable.lock` + `README.txt` + `SHA256SUMS.txt`
+- 覆盖安装到 `%LOCALAPPDATA%\Programs\QLRust`：启动日志 `=== 启动 QLRust 1.15.18 ===`、`插件就绪 loaded=6 extensions=58 errors=0`；实机图片 `SHOW kind=image` 首帧 9 ms、PDF `SHOW kind=pdf` 4 ms、视频 `VIDEO 播放(mpv)` 正常播完；日志无 ERROR
+
+### 未做 / 已知
+
+- 未 `git push`、未打 `v1.15.18` tag（本地 main 已就绪 12 个提交）。
+- 桌面端到端 `smoke.ps1` / `verify-docx` / `verify-pptx` / `verify-sheet` / `verify-media` / `verify-multiwin` 未跑（本机无夹具）；仅实机验证了图片 / PDF / 视频。
+- `scripts/install.ps1` 在本机第二次运行时在复制文件后卡住（CPU 空转、卸载项未更新），本次改为停止进程后覆盖复制 exe/插件并手动更新卸载项版本；脚本卡住问题待查。

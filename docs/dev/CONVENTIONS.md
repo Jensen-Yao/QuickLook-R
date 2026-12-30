@@ -2905,3 +2905,15 @@ lo = min_window_w / base_w
 
 - **症状**：锁定多窗时，视频浮层（`strip_layer::LAYER`）、缩放补间定时器（`ZOOM_ANIM_TIMER`）、列表/扫描槽（`ARCHIVE`/`SCAN`）、文字缩放（`TEXT_ZOOM_PERMILLE`）、`hide_preview` 的全局热键关闭/共享缓存释放及 `sync_media_keys` 会互相覆盖或误伤存活置顶窗；取消扫描后重扫同一目录时旧线程收尾可能覆盖新进度。
 - **修法**：`strip_layer` / `ARCHIVE` / `SCAN` / `TEXT_ZOOM_MAP` 改为按 `HWND` 键隔离；`ZOOM_ANIM_TIMER` 下沉到 `State::zoom_anim_timer`；`ScanState` 增单调 `scan_gen`（避开 Rust 2024 保留关键字 `gen`）；`enter_text_zoom(hwnd)` 守卫配合按 `zoom_permille` 分桶的 `FontSet`（`MAX_BUCKETS = 8`）避免跨窗抖动重建 `HFONT`；`hide_preview` 仅在无其他可见窗时收全局热键与共享缓存。
+
+## #326 `FileTimeToLocalFileTime` 在负时区对 1601 起点会无符号下溢
+
+- **症状**：`folder::local_label(0)` 在 UTC+8 返回 `""`，在 UTC-8 返回 `60056/05/27 21:36`；单测 `local_label_formats_known_instant` 在 Asia/Shanghai 绿、America/Los_Angeles 红（硬编码本地时间差 16 小时）。
+- **根因**：FILETIME 0 = 1601-01-01 00:00 UTC，负时区转本地要减 8 小时 → 超过 u64 下限回绕；之后的 `checked_sub(EPOCH_DIFF)` 拿到巨大值，年份算出 60056。测试还写死了 `2024/01/02 11:04`（UTC+8）。
+- **修法**：`local_label` 在调用 `FileTimeToLocalFileTime` 之前先 `if filetime < EPOCH_DIFF { return String::new(); }`；测试改用 Win32 换本地 FILETIME 后按同一历法规则现算期望值，不再硬编码时区。
+
+## #327 Windows PowerShell 5.1 读 UTF-8 无 BOM 脚本/README 会乱码
+
+- **症状**：本机只有 5.1（无 pwsh 7）时 `pack.ps1` 报 `Unexpected token` 满屏语法错误；`verify-layers` / `verify-prod-panics` / `verify-unsafe-safety` 直接 ParserError；`verify-docsync` 里中文正则 `-match` 全 FAIL（README=-1），但同一脚本在 pwsh 7 正常。
+- **根因**：5.1 对脚本文件默认按系统 ANSI（GBK）解码，无 BOM 的 UTF-8 中文被解成乱码甚至吞掉引号；`Get-Content` 对无 BOM 文本（README.md）默认同样按 ANSI 读，中文匹配失败。
+- **修法**：中文 `.ps1` 加 UTF-8 BOM（`install.ps1` / `collect-diag.ps1` / `pack.ps1` / 三个 verify 脚本）；读 UTF-8 文本显式 `Get-Content -Raw -Encoding UTF8`（`verify-docsync.ps1`）；`pack.ps1` 的 `SHA256SUMS` 用 `-Encoding ascii`（5.1/7 均支持，替代 7 专属的 `utf8NoBOM`）。编辑后要复查 BOM 是否被工具抹掉。
