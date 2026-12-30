@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     打发布包：dist\qlrust-<版本>-win64\ + 同名 zip + SHA256SUMS.txt。
 
@@ -125,7 +125,7 @@ try {
         $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
         "$hash  $rel"
     }
-    $sums | Set-Content (Join-Path $out 'SHA256SUMS.txt') -Encoding utf8NoBOM
+    $sums | Set-Content (Join-Path $out 'SHA256SUMS.txt') -Encoding ascii
     $sums | ForEach-Object { Write-Host "  $_" }
 
     $zip = Join-Path $repo "dist\$name.zip"
