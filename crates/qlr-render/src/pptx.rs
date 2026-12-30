@@ -76,17 +76,23 @@ impl Package {
                 "pptx 条目过大（{declared} 字节 > 上限）：{name}"
             )));
         }
-        self.used = self.used.saturating_add(declared);
-        if self.used > MAX_TOTAL_BYTES {
+        if self.used.saturating_add(declared) > MAX_TOTAL_BYTES {
             return Err(Error::msg("pptx 解压总量超上限".to_string()));
         }
         let cap = (declared as usize).min(4 * 1024 * 1024);
         let mut buf = Vec::with_capacity(cap);
-        entry
+        let read = entry
             .by_ref()
             .take(MAX_ENTRY_BYTES + 1)
             .read_to_end(&mut buf)
             .map_err(|e| Error::msg(format!("读 {name} 失败：{e}")))?;
+        if read as u64 > MAX_ENTRY_BYTES {
+            return Err(Error::msg(format!("pptx 条目实际解压超上限：{name}")));
+        }
+        self.used = self.used.saturating_add(read as u64);
+        if self.used > MAX_TOTAL_BYTES {
+            return Err(Error::msg("pptx 解压总量超上限".to_string()));
+        }
         Ok(Some(buf))
     }
 
@@ -472,11 +478,27 @@ fn parse_theme(node: &Node) -> Colors {
             }
         }
     }
+    // 主题配色默认 clrMap 映射：`tx1/bg1/tx2/bg2` 分别指向 `dk1/lt1/dk2/lt2`。
+    for (alias, target) in [
+        ("tx1", "dk1"),
+        ("bg1", "lt1"),
+        ("tx2", "dk2"),
+        ("bg2", "lt2"),
+    ] {
+        if !map.contains_key(alias)
+            && let Some(&v) = map.get(target)
+        {
+            map.insert(alias.to_string(), v);
+        }
+    }
     map
 }
 
 fn parse_hex(s: &str) -> Option<u32> {
     let t = s.trim();
+    if !t.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     if t.len() == 6 {
         u32::from_str_radix(t, 16).ok()
     } else if t.len() == 8 {
@@ -1023,14 +1045,20 @@ struct SlideCtx<'a> {
     ph: &'a Placeholders,
 }
 
+const MAX_SP_TREE_DEPTH: usize = 64;
+
 fn parse_sp_tree(
     tree: &Node,
     ctx: &SlideCtx,
     map: &Xf,
     images: &mut Vec<ImageSlot>,
-    cache: &mut HashMap<String, u32>,
+    cache: &mut HashMap<(String, u32, u32), u32>,
     pkg: &mut Package,
+    depth: usize,
 ) -> Vec<Shape> {
+    if depth >= MAX_SP_TREE_DEPTH {
+        return Vec::new();
+    }
     let mut shapes = Vec::new();
     for child in &tree.kids {
         if shapes.len() >= MAX_SHAPES_PER_SLIDE {
@@ -1054,7 +1082,15 @@ fn parse_sp_tree(
             }
             "grpSp" => {
                 let cmap = child_map(child, map);
-                shapes.extend(parse_sp_tree(child, ctx, &cmap, images, cache, pkg));
+                shapes.extend(parse_sp_tree(
+                    child,
+                    ctx,
+                    &cmap,
+                    images,
+                    cache,
+                    pkg,
+                    depth + 1,
+                ));
             }
             "cxnSp" => {
                 if let Some(s) = parse_cxn(child, ctx, map) {
@@ -1159,7 +1195,7 @@ fn parse_pic(
     ctx: &SlideCtx,
     map: &Xf,
     images: &mut Vec<ImageSlot>,
-    cache: &mut HashMap<String, u32>,
+    cache: &mut HashMap<(String, u32, u32), u32>,
     _pkg: &mut Package,
 ) -> Option<Shape> {
     let sp_pr = node.child("spPr")?;
@@ -1173,7 +1209,10 @@ fn parse_pic(
         .unwrap_or("")
         .to_string();
 
-    let index = if let Some(&i) = cache.get(&rel.target) {
+    let rw = rect.w.max(1) as u32;
+    let rh = rect.h.max(1) as u32;
+    let cache_key = (rel.target.clone(), rw, rh);
+    let index = if let Some(&i) = cache.get(&cache_key) {
         i
     } else {
         if images.len() >= MAX_IMAGES {
@@ -1181,12 +1220,8 @@ fn parse_pic(
         }
         let i = images.len() as u32;
         // 只记条目名 + 显示尺寸；读字节/解码推迟到该张首次绘制。
-        images.push(ImageSlot::new(
-            rect.w.max(1) as u32,
-            rect.h.max(1) as u32,
-            rel.target.clone(),
-        ));
-        cache.insert(rel.target.clone(), i);
+        images.push(ImageSlot::new(rw, rh, rel.target.clone()));
+        cache.insert(cache_key, i);
         i
     };
     Some(Shape::Picture(Picture {
@@ -1464,7 +1499,22 @@ fn parse_chart(xml: &str, theme: &Colors) -> Option<Chart> {
 // ---------------------------------------------------------------- 图片解码
 
 fn decode_image(bytes: &[u8], want_w: u32, want_h: u32) -> Option<DocImage> {
-    let img = image::load_from_memory(bytes).ok()?;
+    use image::ImageDecoder as _;
+    use image::metadata::Orientation;
+    // 解码前先探测头部尺寸，防小压缩包声明超大宽高触发 OOM abort；同时应用 EXIF 方向。
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut decoder = reader.into_decoder().ok()?;
+    let (sw, sh) = decoder.dimensions();
+    if sw == 0 || sh == 0 || u64::from(sw) * u64::from(sh) > MAX_IMAGE_PIXELS * 4 {
+        return None;
+    }
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
+    if !matches!(orientation, Orientation::NoTransforms) {
+        img.apply_orientation(orientation);
+    }
     let (sw, sh) = img.dimensions();
     if sw == 0 || sh == 0 {
         return None;
@@ -1584,7 +1634,7 @@ pub fn parse_pptx(path: &Path) -> Result<PptxDoc> {
     }
 
     let mut images: Vec<ImageSlot> = Vec::new();
-    let mut img_cache: HashMap<String, u32> = HashMap::new();
+    let mut img_cache: HashMap<(String, u32, u32), u32> = HashMap::new();
     let mut slides: Vec<Slide> = Vec::new();
     for (index, part) in slide_parts.iter().enumerate().take(MAX_SLIDES) {
         let Some(xml) = pkg.read_optional(part)? else {
@@ -1610,6 +1660,7 @@ pub fn parse_pptx(path: &Path) -> Result<PptxDoc> {
                 &mut images,
                 &mut img_cache,
                 &mut pkg,
+                0,
             ));
         }
         // 背景：slide 自身优先，其次 layout/master（resolve_placeholders 已回调 bg）。

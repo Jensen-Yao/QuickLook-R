@@ -43,18 +43,6 @@ use crate::{Bitmap, Canvas};
 /// 日志作用域（`QLRUST_LOG` 里按它过滤）。
 const SCOPE: &str = "media";
 
-/// `MF_SOURCE_READER_ENABLE_AUDIO_PROCESSING`（windows crate 0.62 未导出该属性键）。
-///
-/// 打开音频处理器后，Reader 会在解码器后插一个"重采样/混音"的 MFT，才能把各种源格式
-/// 统一协商成我们指定的 `PCM 16bit × 设备采样率 × 设备声道数`。
-const MF_SOURCE_READER_ENABLE_AUDIO_PROCESSING: windows::core::GUID =
-    windows::core::GUID::from_values(
-        0x0000_2726,
-        0x0000,
-        0x0000,
-        [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
-    );
-
 /// 一条媒体文件的概要信息。字段都能"拿不到就不给"，下游据此降级。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MediaInfo {
@@ -401,15 +389,22 @@ fn current_stride(reader: &IMFSourceReader) -> Option<i32> {
 /// （`MF_MT_DEFAULT_STRIDE < 0`）。不翻的话预览窗里上下颠倒，而且看起来"只是有点怪"，
 /// 很难联想到方向问题。
 fn normalize_bgra(pixels: &[u8], width: u32, height: u32, stride: i32) -> Option<Vec<u8>> {
-    let row = width as usize * 4;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let row = (width as usize).checked_mul(4)?;
     let abs_stride = stride.unsigned_abs() as usize;
     if abs_stride < row {
         return None;
     }
-    if pixels.len() < abs_stride * (height as usize - 1) + row {
+    let need = abs_stride
+        .checked_mul(height as usize - 1)
+        .and_then(|n| n.checked_add(row))?;
+    if pixels.len() < need {
         return None;
     }
-    let mut out = vec![0u8; row * height as usize];
+    let out_len = row.checked_mul(height as usize)?;
+    let mut out = vec![0u8; out_len];
     for y in 0..height as usize {
         let src_row = if stride < 0 {
             height as usize - 1 - y
@@ -435,11 +430,13 @@ fn nv12_to_bgra(pixels: &[u8], width: u32, height: u32, stride: i32) -> Option<V
     let y_stride = stride.unsigned_abs() as usize;
     let uv_stride = y_stride;
     let uv_base = y_stride.checked_mul(h)?;
-    let need = uv_base.checked_add(uv_stride * h.div_ceil(2))?;
+    let uv_size = uv_stride.checked_mul(h.div_ceil(2))?;
+    let need = uv_base.checked_add(uv_size)?;
     if w == 0 || h == 0 || y_stride < w || pixels.len() < need {
         return None;
     }
-    let mut out = vec![0u8; w * h * 4];
+    let out_len = w.checked_mul(h)?.checked_mul(4)?;
+    let mut out = vec![0u8; out_len];
     // 高清（含 720p）按 BT.709，标清按 BT.601；两者都用 limited range 定点系数。
     let hd = h >= 720;
     for y in 0..h {
@@ -447,9 +444,14 @@ fn nv12_to_bgra(pixels: &[u8], width: u32, height: u32, stride: i32) -> Option<V
         let uvrow = &pixels[uv_base + (y / 2) * uv_stride..];
         let orow = &mut out[y * w * 4..(y + 1) * w * 4];
         for x in (0..w).step_by(2) {
-            let u_co = &uvrow[(x / 2) * 2..(x / 2) * 2 + 2];
-            let d = u_co[0] as i32 - 128;
-            let e = u_co[1] as i32 - 128;
+            let uv_x = (x / 2) * 2;
+            let (u_val, v_val) = if uv_x + 1 < uvrow.len() {
+                (uvrow[uv_x], uvrow[uv_x + 1])
+            } else {
+                (128, 128)
+            };
+            let d = u_val as i32 - 128;
+            let e = v_val as i32 - 128;
             for k in 0..2 {
                 let xx = x + k;
                 if xx >= w {
@@ -870,23 +872,16 @@ impl AudioStream {
     }
 }
 
-/// 建一个带**音频处理器**的 Source Reader（重采样/混音到设备格式靠它）。
+/// 建一个音频 Source Reader（重采样/混音由 `SetCurrentMediaType` 按需挂载）。
 fn open_reader_audio(path: &Path) -> Option<IMFSourceReader> {
     let wide = wide_path(path)?;
+    // Media Foundation 并无 `MF_SOURCE_READER_ENABLE_AUDIO_PROCESSING` 属性键；
+    // 之前传的硬编码 GUID 为无效值，直接传 None 即可由 `SetCurrentMediaType` 完成重采样协商。
     // SAFETY: wide 以 NUL 结尾且活得比调用长。
-    let attrs = unsafe {
-        let mut out: Option<IMFAttributes> = None;
-        MFCreateAttributes(&mut out, 2).ok()?;
-        let attrs = out?;
-        attrs
-            .SetUINT32(raw(&MF_SOURCE_READER_ENABLE_AUDIO_PROCESSING), 1)
-            .ok()?;
-        attrs
-    };
-    match unsafe { MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), &attrs) } {
+    match unsafe { MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None) } {
         Ok(reader) => Some(reader),
         Err(e) => {
-            qlr_core::log_debug!(SCOPE, "音频打开失败（{}）：{e}", path.display());
+            qlr_core::log_debug!(SCOPE, "音频打开失败（{}）：{e}", crate::display_name(path));
             None
         }
     }

@@ -15,13 +15,13 @@ pub fn parse_color(s: &str) -> Option<u32> {
     if let Some(hex) = s.strip_prefix('#') {
         let hex = hex.trim();
         return match hex.len() {
-            3 => {
+            3 if hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
                 let r = u8::from_str_radix(&hex[0..1].repeat(2), 16).ok()? as u32;
                 let g = u8::from_str_radix(&hex[1..2].repeat(2), 16).ok()? as u32;
                 let b = u8::from_str_radix(&hex[2..3].repeat(2), 16).ok()? as u32;
                 Some((r << 16) | (g << 8) | b)
             }
-            6 => u32::from_str_radix(hex, 16).ok(),
+            6 if hex.bytes().all(|b| b.is_ascii_hexdigit()) => u32::from_str_radix(hex, 16).ok(),
             _ => None,
         };
     }
@@ -246,22 +246,34 @@ impl Stylesheet {
             let Some(open) = css[i..].find('{').map(|k| i + k) else {
                 break;
             };
-            let sel_text = &css[i..open];
+            let sel_text = css[i..open].trim();
+            // `@media` / `@keyframes` / `@supports` 等可能包含嵌套花括号；
+            // 按花括号深度完整跳过外层块，避免提前停在第一条内层 `}` 破坏后续选择器。
+            if sel_text.starts_with('@') {
+                let mut depth = 1usize;
+                let mut j = open + 1;
+                while j < bytes.len() && depth > 0 {
+                    match bytes[j] {
+                        b'{' => depth += 1,
+                        b'}' => depth -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
             let Some(close) = css[open + 1..].find('}').map(|k| open + 1 + k) else {
                 break;
             };
             let body = &css[open + 1..close];
-            // 选择器可能是逗号分隔的组合；`@` 开头的（@media/@font-face）跳过其选择器部分。
-            let sel_text = sel_text.trim();
-            if !sel_text.starts_with('@') {
-                let decls = Decls::parse(body);
-                for one in sel_text.split(',') {
-                    if let Some(selector) = Selector::parse(one) {
-                        rules.push(CssRule {
-                            selector,
-                            decls: decls.clone(),
-                        });
-                    }
+            let decls = Decls::parse(body);
+            for one in sel_text.split(',') {
+                if let Some(selector) = Selector::parse(one) {
+                    rules.push(CssRule {
+                        selector,
+                        decls: decls.clone(),
+                    });
                 }
             }
             i = close + 1;
@@ -607,5 +619,18 @@ mod tests {
             Some("font-size: 50%"),
         );
         assert_eq!(s.pct(), 50);
+    }
+
+    #[test]
+    fn media_block_with_nested_braces_does_not_corrupt_following_rules() {
+        let sheet = Stylesheet::parse(
+            "@media (min-width: 600px) { .a { color: #ff0000; } } .b { color: #0000ff; }",
+        );
+        assert_eq!(sheet.rules.len(), 1);
+        assert_eq!(sheet.rules[0].selector.classes, vec!["b".to_string()]);
+        assert_eq!(
+            sheet.rules[0].decls.items,
+            vec![("color".to_string(), "#0000ff".to_string())]
+        );
     }
 }

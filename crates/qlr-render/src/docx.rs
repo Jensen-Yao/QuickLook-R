@@ -166,36 +166,121 @@ pub fn document_layout(path: &Path) -> Option<PageSetup> {
     let zip = zip::ZipArchive::new(file).ok()?;
     let mut pkg = Package { zip, used: 0 };
     let document = pkg.read_optional("word/document.xml").ok()??;
+    Some(parse_page_setup(&document))
+}
+
+/// 从 `document.xml` 提取页面尺寸与边距（与 `parse_flows` 一致：优先取 `w:body` 直接子级最后一个 `sectPr`）。
+fn parse_page_setup(xml: &str) -> PageSetup {
     let mut setup = PageSetup::a4();
-    if let Some(attrs) = find_tag_attrs(&document, "pgSz") {
-        if let Some(w) = attrs_get(attrs, "w:w").and_then(|v| v.parse::<i64>().ok()) {
-            let w = twips_to_px(w).max(1) as u32;
-            if w > 100 {
-                setup.page_w = w;
+    let mut r = Reader::new(xml);
+    let mut in_body = false;
+    let mut depth = 0usize;
+    let mut in_body_sect = false;
+    let mut body_sect: Option<PageSetup> = None;
+    let mut fallback_sz: Option<&str> = None;
+    let mut fallback_mar: Option<&str> = None;
+    loop {
+        match r.next() {
+            Ev::Start { name, attrs, empty } => {
+                let n = local(name);
+                if !in_body {
+                    if n == "body" && !empty {
+                        in_body = true;
+                        depth = 0;
+                    }
+                    continue;
+                }
+                if depth == 0 && n == "sectPr" && !empty {
+                    in_body_sect = true;
+                    body_sect = Some(PageSetup::a4());
+                } else if in_body_sect && depth == 1 {
+                    if let Some(cur) = body_sect.as_mut() {
+                        if n == "pgSz" {
+                            apply_pg_sz(attrs, cur);
+                        } else if n == "pgMar" {
+                            apply_pg_mar(attrs, cur);
+                        }
+                    }
+                } else {
+                    if fallback_sz.is_none() && n == "pgSz" {
+                        fallback_sz = Some(attrs);
+                    }
+                    if fallback_mar.is_none() && n == "pgMar" {
+                        fallback_mar = Some(attrs);
+                    }
+                }
+                if !empty {
+                    depth += 1;
+                }
             }
-        }
-        if let Some(h) = attrs_get(attrs, "w:h").and_then(|v| v.parse::<i64>().ok()) {
-            let h = twips_to_px(h).max(1) as u32;
-            if h > 100 {
-                setup.page_h = h;
+            Ev::End(name) => {
+                if !in_body {
+                    continue;
+                }
+                if depth == 0 && local(name) == "body" {
+                    break;
+                }
+                if depth > 0 {
+                    depth -= 1;
+                    if depth == 0 && in_body_sect {
+                        in_body_sect = false;
+                    }
+                }
             }
+            Ev::Eof => break,
+            _ => {}
         }
     }
-    if let Some(attrs) = find_tag_attrs(&document, "pgMar") {
-        if let Some(v) = attrs_get(attrs, "w:left").and_then(|v| v.parse::<i64>().ok()) {
-            setup.margin_left = twips_to_px(v);
-        }
-        if let Some(v) = attrs_get(attrs, "w:right").and_then(|v| v.parse::<i64>().ok()) {
-            setup.margin_right = twips_to_px(v);
-        }
-        if let Some(v) = attrs_get(attrs, "w:top").and_then(|v| v.parse::<i64>().ok()) {
-            setup.margin_top = twips_to_px(v);
-        }
-        if let Some(v) = attrs_get(attrs, "w:bottom").and_then(|v| v.parse::<i64>().ok()) {
-            setup.margin_bottom = twips_to_px(v);
+    if let Some(s) = body_sect {
+        return s;
+    }
+    if let Some(attrs) = fallback_sz {
+        apply_pg_sz(attrs, &mut setup);
+    }
+    if let Some(attrs) = fallback_mar {
+        apply_pg_mar(attrs, &mut setup);
+    }
+    setup
+}
+
+fn apply_pg_sz(attrs: &str, setup: &mut PageSetup) {
+    if let Some(v) = attrs_get(attrs, "w:w").and_then(|v| v.parse::<i64>().ok()) {
+        let w = twips_to_px(v).max(1) as u32;
+        if w > 100 {
+            setup.page_w = w;
         }
     }
-    Some(setup)
+    if let Some(v) = attrs_get(attrs, "w:h").and_then(|v| v.parse::<i64>().ok()) {
+        let h = twips_to_px(v).max(1) as u32;
+        if h > 100 {
+            setup.page_h = h;
+        }
+    }
+    // 兼容只写了 `w:orient="landscape"` 却未交换 w/h 的生成器（规范里横版应 w>h）。
+    match attrs_get(attrs, "w:orient") {
+        Some("landscape") if setup.page_w < setup.page_h => {
+            std::mem::swap(&mut setup.page_w, &mut setup.page_h);
+        }
+        Some("portrait") if setup.page_w > setup.page_h => {
+            std::mem::swap(&mut setup.page_w, &mut setup.page_h);
+        }
+        _ => {}
+    }
+}
+
+fn apply_pg_mar(attrs: &str, setup: &mut PageSetup) {
+    if let Some(v) = attrs_get(attrs, "w:left").and_then(|v| v.parse::<i64>().ok()) {
+        setup.margin_left = twips_to_px(v);
+    }
+    if let Some(v) = attrs_get(attrs, "w:right").and_then(|v| v.parse::<i64>().ok()) {
+        setup.margin_right = twips_to_px(v);
+    }
+    if let Some(v) = attrs_get(attrs, "w:top").and_then(|v| v.parse::<i64>().ok()) {
+        setup.margin_top = twips_to_px(v);
+    }
+    if let Some(v) = attrs_get(attrs, "w:bottom").and_then(|v| v.parse::<i64>().ok()) {
+        setup.margin_bottom = twips_to_px(v);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -478,10 +563,19 @@ struct TableFlow {
 }
 
 #[derive(Clone)]
+struct ImageRowFlow {
+    images: Vec<PendingImage>,
+    align: HAlign,
+    space_before: i32,
+    space_after: i32,
+    page_break_before: bool,
+}
+
+#[derive(Clone)]
 enum Flow {
     Para(ParaFlow),
     Table(TableFlow),
-    Image(PendingImage),
+    ImageRow(ImageRowFlow),
 }
 
 struct SectInfo {
@@ -817,39 +911,6 @@ fn read_text_node(r: &mut Reader) -> String {
     out
 }
 
-/// 找某个标签（如 `w:pgSz`）的属性片段（第一个匹配 `<tag ...>`）。
-fn find_tag_attrs<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
-    let needle = format!("<{tag}");
-    let mut from = 0;
-    while let Some(pos) = xml[from..].find(&needle) {
-        let abs = from + pos;
-        let after = abs + needle.len();
-        let b = xml.as_bytes();
-        let boundary =
-            after >= b.len() || matches!(b[after], b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>');
-        if boundary {
-            let mut i = after;
-            let mut q = 0u8;
-            while i < b.len() {
-                let c = b[i];
-                if q != 0 {
-                    if c == q {
-                        q = 0;
-                    }
-                } else if c == b'"' || c == b'\'' {
-                    q = c;
-                } else if c == b'>' {
-                    break;
-                }
-                i += 1;
-            }
-            return Some(&xml[after..i]);
-        }
-        from = after;
-    }
-    None
-}
-
 fn extract_title(xml: &str) -> Option<String> {
     let start = xml.find("<dc:title")?;
     let after = xml[start..].find('>')? + start + 1;
@@ -913,6 +974,9 @@ impl Package {
             return Err(Error::msg(format!("{name} 解压超过单条目上限")));
         }
         self.used = self.used.saturating_add(read as u64);
+        if self.used > MAX_TOTAL_BYTES {
+            return Err(Error::msg("docx 解压总量超过上限（疑似压缩炸弹）"));
+        }
         Ok(buf)
     }
 }
@@ -939,15 +1003,25 @@ fn decode_xml(bytes: &[u8]) -> String {
 }
 
 fn resolve_target(base_dir: &str, target: &str) -> String {
-    let t = target.trim();
-    if let Some(stripped) = t.strip_prefix('/') {
-        return stripped.to_string();
-    }
-    if base_dir.is_empty() {
-        t.to_string()
+    let t = target.trim().replace('\\', "/");
+    let raw = if let Some(stripped) = t.strip_prefix('/') {
+        stripped.to_string()
+    } else if base_dir.is_empty() {
+        t
     } else {
-        format!("{base_dir}/{}", t.trim_start_matches("./"))
+        format!("{base_dir}/{t}")
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                let _ = parts.pop();
+            }
+            s => parts.push(s),
+        }
     }
+    parts.join("/")
 }
 
 /// document.xml.rels：`Id → 解析后的 part 路径`（相对 zip 根，如 `word/media/image1.png`）。
@@ -1023,6 +1097,16 @@ fn parse_doc_defaults(r: &mut Reader, run: &mut RunStyle, ppr: &mut PProps) {
     loop {
         match r.next() {
             Ev::Start { name, empty, .. } => match local(name) {
+                "rPrDefault" => {
+                    if !empty {
+                        parse_doc_default_rpr(r, &mut run_patch);
+                    }
+                }
+                "pPrDefault" => {
+                    if !empty {
+                        parse_doc_default_ppr(r, &mut ppr_raw);
+                    }
+                }
                 "rPr" => {
                     if !empty {
                         parse_rpr(r, &mut run_patch);
@@ -1046,6 +1130,38 @@ fn parse_doc_defaults(r: &mut Reader, run: &mut RunStyle, ppr: &mut PProps) {
     }
     run_patch.apply(run);
     ppr_raw.patch.apply(ppr);
+}
+
+fn parse_doc_default_rpr(r: &mut Reader, patch: &mut RunPatch) {
+    loop {
+        match r.next() {
+            Ev::Start { name, empty, .. } => {
+                if local(name) == "rPr" && !empty {
+                    parse_rpr(r, patch);
+                } else if !empty {
+                    skip_element(r);
+                }
+            }
+            Ev::End(_) | Ev::Eof => break,
+            _ => {}
+        }
+    }
+}
+
+fn parse_doc_default_ppr(r: &mut Reader, ppr_raw: &mut PPrRaw) {
+    loop {
+        match r.next() {
+            Ev::Start { name, empty, .. } => {
+                if local(name) == "pPr" && !empty {
+                    *ppr_raw = parse_ppr(r);
+                } else if !empty {
+                    skip_element(r);
+                }
+            }
+            Ev::End(_) | Ev::Eof => break,
+            _ => {}
+        }
+    }
 }
 
 fn parse_style_def(r: &mut Reader) -> StyleDef {
@@ -1148,7 +1264,7 @@ fn parse_flows(xml: &str, ctx: &Ctx) -> (Vec<Flow>, Option<SectInfo>) {
                 }
                 "tbl" => {
                     if !empty {
-                        out.push(Flow::Table(parse_table(&mut r, ctx)));
+                        out.push(Flow::Table(parse_table(&mut r, ctx, 0)));
                     }
                 }
                 "sectPr" => {
@@ -1182,38 +1298,8 @@ fn parse_sect(r: &mut Reader) -> SectInfo {
     loop {
         match r.next() {
             Ev::Start { name, attrs, empty } => match local(name) {
-                "pgSz" => {
-                    if let Some(v) = attrs_get(attrs, "w:w").and_then(|v| v.parse::<i64>().ok()) {
-                        let w = twips_to_px(v).max(1) as u32;
-                        if w > 100 {
-                            setup.page_w = w;
-                        }
-                    }
-                    if let Some(v) = attrs_get(attrs, "w:h").and_then(|v| v.parse::<i64>().ok()) {
-                        let h = twips_to_px(v).max(1) as u32;
-                        if h > 100 {
-                            setup.page_h = h;
-                        }
-                    }
-                }
-                "pgMar" => {
-                    if let Some(v) = attrs_get(attrs, "w:left").and_then(|v| v.parse::<i64>().ok())
-                    {
-                        setup.margin_left = twips_to_px(v);
-                    }
-                    if let Some(v) = attrs_get(attrs, "w:right").and_then(|v| v.parse::<i64>().ok())
-                    {
-                        setup.margin_right = twips_to_px(v);
-                    }
-                    if let Some(v) = attrs_get(attrs, "w:top").and_then(|v| v.parse::<i64>().ok()) {
-                        setup.margin_top = twips_to_px(v);
-                    }
-                    if let Some(v) =
-                        attrs_get(attrs, "w:bottom").and_then(|v| v.parse::<i64>().ok())
-                    {
-                        setup.margin_bottom = twips_to_px(v);
-                    }
-                }
+                "pgSz" => apply_pg_sz(attrs, &mut setup),
+                "pgMar" => apply_pg_mar(attrs, &mut setup),
                 "headerReference" => {
                     let ty = attrs_get(attrs, "w:type").unwrap_or("default");
                     if (ty == "default" || ty == "first")
@@ -1326,20 +1412,49 @@ fn parse_paragraph(r: &mut Reader, ctx: &Ctx, out: &mut Vec<Flow>) {
         });
     }
 
-    out.push(Flow::Para(ParaFlow {
-        runs,
-        align: props.align,
-        space_before: props.space_before,
-        space_after: props.space_after,
-        indent_left: props.indent_left,
-        indent_right: props.indent_right,
-        line_mult: props.line_mult,
-        line_fixed: props.line_fixed,
-        page_break_before: props.page_break_before,
-        num: ppr.num,
-    }));
-    for img in images {
-        out.push(Flow::Image(img));
+    // 纯图片段落（没有可见文字且无编号）不额外塞一个空段落：
+    // 否则图片前会多出一条空气行，满页图片会被顶到下一页（先出一页空白）。
+    // 同一段落里的多张图片打包成 `ImageRow`，排版时横向并排（超出页宽再折行）。
+    let has_page_break = runs.iter().any(|r| r.text.contains('\u{0C}'));
+    let has_visible_text = runs.iter().any(|r| {
+        r.text
+            .chars()
+            .any(|c| !matches!(c, ' ' | '\t' | '\r' | '\n' | '\u{0C}'))
+    });
+    if has_visible_text || ppr.num.is_some() || images.is_empty() {
+        out.push(Flow::Para(ParaFlow {
+            runs,
+            align: props.align,
+            space_before: props.space_before,
+            space_after: if images.is_empty() {
+                props.space_after
+            } else {
+                0
+            },
+            indent_left: props.indent_left,
+            indent_right: props.indent_right,
+            line_mult: props.line_mult,
+            line_fixed: props.line_fixed,
+            page_break_before: props.page_break_before,
+            num: ppr.num,
+        }));
+        if !images.is_empty() {
+            out.push(Flow::ImageRow(ImageRowFlow {
+                images,
+                align: props.align,
+                space_before: 0,
+                space_after: props.space_after,
+                page_break_before: false,
+            }));
+        }
+    } else {
+        out.push(Flow::ImageRow(ImageRowFlow {
+            images,
+            align: props.align,
+            space_before: props.space_before,
+            space_after: props.space_after,
+            page_break_before: props.page_break_before || has_page_break,
+        }));
     }
 }
 
@@ -1529,6 +1644,11 @@ fn parse_run(r: &mut Reader, specs: &mut Vec<(String, RunPatch)>, images: &mut V
                         if let Some(img) = parse_vml_pict(r) {
                             images.push(img);
                         }
+                    }
+                }
+                "AlternateContent" => {
+                    if !empty {
+                        parse_alternate_content_images(r, images);
                     }
                 }
                 _ => {
@@ -1764,11 +1884,24 @@ fn parse_vml_pict(r: &mut Reader) -> Option<PendingImage> {
     })
 }
 
-/// 从 VML style 串里取 `width:123pt` / `width:100px` 的像素值。
+/// 从 VML style 串里取 `width:123pt` / `width:100px` 的像素值（按声明边界匹配，避免把 `min-width` 误认作 `width`）。
 fn style_px(style: &str, key: &str) -> i32 {
     let needle = format!("{key}:");
-    let Some(pos) = style.find(&needle) else {
-        return 0;
+    let mut from = 0usize;
+    let pos = loop {
+        let Some(rel) = style.get(from..).and_then(|tail| tail.find(&needle)) else {
+            return 0;
+        };
+        let at = from + rel;
+        let boundary = at == 0
+            || matches!(
+                style.as_bytes().get(at - 1),
+                Some(b';' | b' ' | b'\t' | b'\r' | b'\n')
+            );
+        if boundary {
+            break at;
+        }
+        from = at + needle.len();
     };
     let rest = style[pos + needle.len()..].trim_start();
     let mut num = String::new();
@@ -1800,8 +1933,14 @@ fn style_px(style: &str, key: &str) -> i32 {
 // 表格解析
 // ---------------------------------------------------------------------------
 
-fn parse_table(r: &mut Reader, ctx: &Ctx) -> TableFlow {
+const MAX_TABLE_DEPTH: usize = 16;
+
+fn parse_table(r: &mut Reader, ctx: &Ctx, depth: usize) -> TableFlow {
     let mut tf = TableFlow::default();
+    if depth >= MAX_TABLE_DEPTH {
+        skip_element(r);
+        return tf;
+    }
     loop {
         match r.next() {
             Ev::Start { name, empty, .. } => match local(name) {
@@ -1817,7 +1956,7 @@ fn parse_table(r: &mut Reader, ctx: &Ctx) -> TableFlow {
                 }
                 "tr" => {
                     if !empty {
-                        tf.rows.push(parse_row(r, ctx));
+                        tf.rows.push(parse_row(r, ctx, depth));
                     }
                 }
                 _ => {
@@ -1878,7 +2017,7 @@ fn parse_tblgrid(r: &mut Reader, tf: &mut TableFlow) {
     }
 }
 
-fn parse_row(r: &mut Reader, ctx: &Ctx) -> RowFlow {
+fn parse_row(r: &mut Reader, ctx: &Ctx, depth: usize) -> RowFlow {
     let mut row = RowFlow {
         cells: Vec::new(),
         min_h: 0,
@@ -1893,7 +2032,7 @@ fn parse_row(r: &mut Reader, ctx: &Ctx) -> RowFlow {
                 }
                 "tc" => {
                     if !empty {
-                        row.cells.push(parse_cell(r, ctx));
+                        row.cells.push(parse_cell(r, ctx, depth));
                     }
                 }
                 _ => {
@@ -1934,7 +2073,7 @@ fn parse_trpr(r: &mut Reader, row: &mut RowFlow) {
     }
 }
 
-fn parse_cell(r: &mut Reader, ctx: &Ctx) -> CellFlow {
+fn parse_cell(r: &mut Reader, ctx: &Ctx, depth: usize) -> CellFlow {
     let mut cell = CellFlow {
         colspan: 1,
         vmerge: VMerge::None,
@@ -1956,7 +2095,8 @@ fn parse_cell(r: &mut Reader, ctx: &Ctx) -> CellFlow {
                 }
                 "tbl" => {
                     if !empty {
-                        cell.blocks.push(Flow::Table(parse_table(r, ctx)));
+                        cell.blocks
+                            .push(Flow::Table(parse_table(r, ctx, depth + 1)));
                     }
                 }
                 _ => {
@@ -2286,6 +2426,10 @@ fn roman(mut n: i32, upper: bool) -> String {
     if n <= 0 {
         n = 1;
     }
+    // 超过标准罗马数字范围退回十进制，避免恶意超大 start 循环数百万次。
+    if n > 3999 {
+        return n.to_string();
+    }
     const VALS: [(i32, &str); 13] = [
         (1000, "m"),
         (900, "cm"),
@@ -2478,7 +2622,19 @@ fn layout_table(
     measure: &Measure,
     left: i32,
     top: i32,
+    depth: usize,
 ) -> (Table, i32) {
+    if depth >= MAX_TABLE_DEPTH {
+        return (
+            Table {
+                rect: Rect::new(left, top, 0, 0),
+                col_x: vec![0],
+                rows: Vec::new(),
+                borders: false,
+            },
+            top,
+        );
+    }
     let mut cols: Vec<i32> = if tf.col_widths.is_empty() {
         vec![avail.max(40)]
     } else {
@@ -2522,7 +2678,7 @@ fn layout_table(
             let (blocks, h) = if cell.vmerge == VMerge::Continue {
                 (Vec::new(), 0)
             } else {
-                stack_flows(&cell.blocks, avail_c, measure, 0, 0)
+                stack_flows(&cell.blocks, avail_c, measure, 0, 0, depth + 1)
             };
             rh = rh.max(h + 2 * CELL_PAD);
             laid.push(LaidCell {
@@ -2591,6 +2747,7 @@ fn stack_flows(
     measure: &Measure,
     left: i32,
     top: i32,
+    depth: usize,
 ) -> (Vec<Block>, i32) {
     let mut out: Vec<Block> = Vec::new();
     let mut y = top;
@@ -2637,68 +2794,198 @@ fn stack_flows(
                 y += pf.space_after;
             }
             Flow::Table(tf) => {
-                let (table, ny) = layout_table(tf, avail, measure, left, y);
+                let (table, ny) = layout_table(tf, avail, measure, left, y, depth);
                 out.push(Block::Table(table));
                 y = ny;
             }
-            Flow::Image(img) => {
-                // 单元格里的图片：暂不贴（保留高度），避免依赖 image_map
-                let (w, h) = fit_image(img.w, img.h, avail);
-                if w > 0 && h > 0 {
-                    out.push(Block::Image(ImageBlock {
-                        rect: Rect::new(left, y, w, h),
-                        image: u32::MAX,
-                        alt: img.alt.clone(),
-                    }));
-                    y += h;
+            Flow::ImageRow(row) => {
+                // 单元格里的图片：暂不贴（保留占位几何），避免依赖 image_map
+                if !b_is_empty_space(row.space_before, y, top) {
+                    y += row.space_before;
                 }
+                let sized: Vec<SizedImage> = row
+                    .images
+                    .iter()
+                    .filter_map(|img| {
+                        let (w, h) = fit_image_in_box(img.w, img.h, avail, None);
+                        (w > 0 && h > 0).then(|| SizedImage {
+                            image: u32::MAX,
+                            w,
+                            h,
+                            alt: img.alt.clone(),
+                        })
+                    })
+                    .collect();
+                for line in pack_image_rows(sized, avail) {
+                    let mut x = align_x(left, avail, line.width, row.align);
+                    for item in line.items {
+                        out.push(Block::Image(ImageBlock {
+                            rect: Rect::new(x, y + (line.height - item.h), item.w, item.h),
+                            image: item.image,
+                            alt: item.alt,
+                        }));
+                        x += item.w;
+                    }
+                    y += line.height;
+                }
+                y += row.space_after;
             }
         }
     }
     (out, y)
 }
 
-fn fit_image(w: i32, h: i32, avail: i32) -> (i32, i32) {
-    if w <= 0 || h <= 0 {
+fn fit_image_in_box(w: i32, h: i32, max_w: i32, max_h: Option<i32>) -> (i32, i32) {
+    if w <= 0 || h <= 0 || max_w <= 0 {
         return (0, 0);
     }
-    if w <= avail {
-        (w, h)
-    } else {
-        let nh = (h as i64 * avail as i64 / w as i64) as i32;
-        (avail, nh.max(1))
+    let mut dw = w;
+    let mut dh = h;
+    if dw > max_w {
+        dh = ((dh as i64 * max_w as i64) / dw as i64).max(1) as i32;
+        dw = max_w;
     }
+    if let Some(mh) = max_h
+        && mh > 0
+        && dh > mh
+    {
+        dw = ((dw as i64 * mh as i64) / dh as i64).max(1) as i32;
+        dh = mh;
+    }
+    (dw, dh)
+}
+
+fn align_x(left: i32, avail: i32, content_w: i32, align: HAlign) -> i32 {
+    match align {
+        HAlign::Center => left + ((avail - content_w) / 2).max(0),
+        HAlign::Right => left + (avail - content_w).max(0),
+        HAlign::Left | HAlign::Justify => left,
+    }
+}
+
+fn b_is_empty_space(space_before: i32, y: i32, top: i32) -> bool {
+    space_before <= 0 || y <= top
+}
+
+struct SizedImage {
+    image: u32,
+    w: i32,
+    h: i32,
+    alt: String,
+}
+
+struct ImageLine {
+    width: i32,
+    height: i32,
+    items: Vec<SizedImage>,
+}
+
+/// 把同段多张图片按行打包：能并排放进 `max_w` 就并排（允许 ≤4px 取整误差），放不下再换行。
+fn pack_image_rows(items: Vec<SizedImage>, max_w: i32) -> Vec<ImageLine> {
+    const ROUND_SLACK: i32 = 4;
+    let slack_limit = max_w.saturating_add(ROUND_SLACK);
+    let mut rows: Vec<ImageLine> = Vec::new();
+    let mut cur: Vec<SizedImage> = Vec::new();
+    let mut cur_w = 0i32;
+    let mut cur_h = 0i32;
+    for item in items {
+        if !cur.is_empty() && cur_w.saturating_add(item.w) > slack_limit {
+            rows.push(ImageLine {
+                width: cur_w,
+                height: cur_h,
+                items: std::mem::take(&mut cur),
+            });
+            cur_w = 0;
+            cur_h = 0;
+        }
+        cur_w = cur_w.saturating_add(item.w);
+        cur_h = cur_h.max(item.h);
+        cur.push(item);
+    }
+    if !cur.is_empty() {
+        rows.push(ImageLine {
+            width: cur_w,
+            height: cur_h,
+            items: cur,
+        });
+    }
+    // 仅因 EMU→px 取整超出 1..=4px 的行，等比微缩回 `max_w`，避免右边缘越界。
+    for line in &mut rows {
+        if line.width > max_w && line.width <= slack_limit && max_w > 0 {
+            let f = max_w as f32 / line.width as f32;
+            let mut new_w = 0i32;
+            let mut new_h = 0i32;
+            for item in &mut line.items {
+                item.w = ((item.w as f32 * f).floor() as i32).max(1);
+                item.h = ((item.h as f32 * f).floor() as i32).max(1);
+                new_w += item.w;
+                new_h = new_h.max(item.h);
+            }
+            line.width = new_w;
+            line.height = new_h;
+        }
+    }
+    rows
 }
 
 fn place_table(b: &mut Builder, tf: &TableFlow, measure: &Measure) {
     // 先干排一次拿高度（表格不跨页拆分）
-    let (_, dry_end) = layout_table(tf, b.content_w, measure, b.left, 0);
+    let (_, dry_end) = layout_table(tf, b.content_w, measure, b.left, 0, 0);
     let table_h = dry_end;
     if b.y + table_h > b.bottom && !b.is_empty() {
         b.new_page();
     }
-    let (table, end_y) = layout_table(tf, b.content_w, measure, b.left, b.y);
+    let (table, end_y) = layout_table(tf, b.content_w, measure, b.left, b.y, 0);
     b.cur.blocks.push(Block::Table(table));
     b.y = end_y;
 }
 
-fn place_image(b: &mut Builder, img: &PendingImage, image_map: &HashMap<String, usize>) {
-    let Some(&index) = image_map.get(&img.rid) else {
-        return;
-    };
-    let (w, h) = fit_image(img.w, img.h, b.content_w);
-    if w <= 0 || h <= 0 {
+fn place_image_row(
+    b: &mut Builder,
+    row: &ImageRowFlow,
+    image_map: &HashMap<String, usize>,
+    force_break: bool,
+) {
+    let page_h_avail = (b.bottom - b.top).max(1);
+    let sized: Vec<SizedImage> = row
+        .images
+        .iter()
+        .filter_map(|img| {
+            let &index = image_map.get(&img.rid)?;
+            let (w, h) = fit_image_in_box(img.w, img.h, b.content_w, Some(page_h_avail));
+            (w > 0 && h > 0).then(|| SizedImage {
+                image: index as u32,
+                w,
+                h,
+                alt: img.alt.clone(),
+            })
+        })
+        .collect();
+    if sized.is_empty() {
         return;
     }
-    if b.y + h > b.bottom && !b.is_empty() {
+    if (row.page_break_before || force_break) && !b.is_empty() {
         b.new_page();
     }
-    b.cur.blocks.push(Block::Image(ImageBlock {
-        rect: Rect::new(b.left, b.y, w, h),
-        image: index as u32,
-        alt: img.alt.clone(),
-    }));
-    b.y += h;
+    if !b.is_empty() && row.space_before > 0 {
+        b.y += row.space_before;
+    }
+    for line in pack_image_rows(sized, b.content_w) {
+        if b.y + line.height > b.bottom && !b.is_empty() {
+            b.new_page();
+        }
+        let mut x = align_x(b.left, b.content_w, line.width, row.align);
+        for item in line.items {
+            b.cur.blocks.push(Block::Image(ImageBlock {
+                rect: Rect::new(x, b.y + (line.height - item.h), item.w, item.h),
+                image: item.image,
+                alt: item.alt,
+            }));
+            x += item.w;
+        }
+        b.y += line.height;
+    }
+    b.y += row.space_after;
 }
 
 /// 段落是否"只有一个分页符、没有可见文字"（python-docx 的 `add_page_break()` 就是这种独立段落）。
@@ -2760,12 +3047,9 @@ fn layout_document(
                 pending_break = false;
                 place_table(&mut b, tf, measure);
             }
-            Flow::Image(img) => {
-                if pending_break && !b.is_empty() {
-                    b.new_page();
-                }
+            Flow::ImageRow(row) => {
+                place_image_row(&mut b, row, image_map, pending_break);
                 pending_break = false;
-                place_image(&mut b, img, image_map);
             }
         }
     }
@@ -2888,8 +3172,82 @@ fn build_overlay_lines(
 // 图片解码
 // ---------------------------------------------------------------------------
 
+fn parse_alternate_content_images(r: &mut Reader, images: &mut Vec<PendingImage>) {
+    let mut choice_imgs: Vec<PendingImage> = Vec::new();
+    let mut fallback_imgs: Vec<PendingImage> = Vec::new();
+    loop {
+        match r.next() {
+            Ev::Start { name, empty, .. } => match local(name) {
+                "Choice" if !empty => collect_alt_branch_images(r, &mut choice_imgs),
+                "Fallback" if !empty => collect_alt_branch_images(r, &mut fallback_imgs),
+                _ => {
+                    if !empty {
+                        skip_element(r);
+                    }
+                }
+            },
+            Ev::End(name) if local(name) == "AlternateContent" => break,
+            Ev::Eof => break,
+            _ => {}
+        }
+    }
+    if !choice_imgs.is_empty() {
+        images.extend(choice_imgs);
+    } else {
+        images.extend(fallback_imgs);
+    }
+}
+
+fn collect_alt_branch_images(r: &mut Reader, out: &mut Vec<PendingImage>) {
+    let mut depth = 0usize;
+    loop {
+        match r.next() {
+            Ev::Start { name, empty, .. } => match local(name) {
+                "drawing" if !empty => {
+                    if let Some(img) = parse_drawing(r) {
+                        out.push(img);
+                    }
+                }
+                "pict" if !empty => {
+                    if let Some(img) = parse_vml_pict(r) {
+                        out.push(img);
+                    }
+                }
+                _ => {
+                    if !empty {
+                        depth += 1;
+                    }
+                }
+            },
+            Ev::End(_) => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            Ev::Eof => break,
+            _ => {}
+        }
+    }
+}
+
 fn decode_image(bytes: &[u8], target_w: i32, target_h: i32) -> Option<DocImage> {
-    let img = image::load_from_memory(bytes).ok()?;
+    use image::ImageDecoder as _;
+    use image::metadata::Orientation;
+    // 先读头部尺寸挡住超大压缩图，避免整图解码触发 OOM abort；同时应用 EXIF 方向。
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut decoder = reader.into_decoder().ok()?;
+    let (sw, sh) = decoder.dimensions();
+    if sw == 0 || sh == 0 || u64::from(sw) * u64::from(sh) > MAX_IMAGE_PIXELS {
+        return None;
+    }
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
+    if !matches!(orientation, Orientation::NoTransforms) {
+        img.apply_orientation(orientation);
+    }
     let rgba = img.to_rgba8();
     let (sw, sh) = rgba.dimensions();
     if sw == 0 || sh == 0 {
@@ -2988,8 +3346,10 @@ pub fn ensure_page_images(doc: &DocDoc, page: usize) {
 
 fn collect_image_rids(flow: &Flow, out: &mut HashMap<String, usize>) {
     match flow {
-        Flow::Image(img) => {
-            out.entry(img.rid.clone()).or_insert(0);
+        Flow::ImageRow(row) => {
+            for img in &row.images {
+                out.entry(img.rid.clone()).or_insert(0);
+            }
         }
         Flow::Table(tf) => {
             for row in &tf.rows {
@@ -3006,7 +3366,11 @@ fn collect_image_rids(flow: &Flow, out: &mut HashMap<String, usize>) {
 
 fn collect_pending(flow: &Flow, out: &mut Vec<(String, i32, i32)>) {
     match flow {
-        Flow::Image(img) => out.push((img.rid.clone(), img.w, img.h)),
+        Flow::ImageRow(row) => {
+            for img in &row.images {
+                out.push((img.rid.clone(), img.w, img.h));
+            }
+        }
         Flow::Table(tf) => {
             for row in &tf.rows {
                 for cell in &row.cells {
@@ -3214,5 +3578,103 @@ mod tests {
     fn emu_and_twips_helpers_via_document_setup() {
         assert_eq!(emu_to_px(914_400), 96);
         assert_eq!(twips_to_px(1440), 96);
+    }
+
+    #[test]
+    fn page_setup_parses_prefixed_pgsz_and_orient() {
+        let xml_landscape = r#"<w:document><w:body><w:p/>
+            <w:sectPr>
+              <w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/>
+              <w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720"/>
+            </w:sectPr></w:body></w:document>"#;
+        let s = parse_page_setup(xml_landscape);
+        assert!(s.page_w > s.page_h, "横版应 w>h：{}x{}", s.page_w, s.page_h);
+        assert_eq!((s.page_w, s.page_h), (1123, 794));
+        assert_eq!(s.margin_left, 48);
+
+        // 仅写 orient="landscape" 而未交换 w/h 时也应转成横版
+        let xml_orient_only = r#"<w:document><w:body><w:sectPr>
+              <w:pgSz w:w="11906" w:h="16838" w:orient="landscape"/>
+            </w:sectPr></w:body></w:document>"#;
+        let s2 = parse_page_setup(xml_orient_only);
+        assert_eq!((s2.page_w, s2.page_h), (1123, 794));
+    }
+
+    #[test]
+    fn two_images_in_same_paragraph_stay_on_one_landscape_page() {
+        // 模拟横版 A4 页面上同一段并排放置两张竖长手机截图（中间夹空格 run）
+        let document = r#"<w:document><w:body>
+            <w:p>
+              <w:r><w:drawing><wp:inline><wp:extent cx="2667000" cy="5715000"/>
+                <a:blip r:embed="rId1"/></wp:inline></w:drawing></w:r>
+              <w:r><w:t xml:space="preserve"> </w:t></w:r>
+              <w:r><w:drawing><wp:inline><wp:extent cx="2667000" cy="5715000"/>
+                <a:blip r:embed="rId2"/></wp:inline></w:drawing></w:r>
+            </w:p>
+            <w:sectPr>
+              <w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/>
+              <w:pgMar w:left="720" w:right="720" w:top="720" w:bottom="720"/>
+            </w:sectPr>
+          </w:body></w:document>"#;
+        let ctx = Ctx::empty();
+        let (flows, sect) = parse_flows(document, &ctx);
+        assert_eq!(flows.len(), 1, "纯图片段不应多出空白段落");
+        let mut image_map = HashMap::new();
+        image_map.insert("rId1".to_string(), 0);
+        image_map.insert("rId2".to_string(), 1);
+        let images = vec![
+            ImageSlot::new(280, 600, "word/media/1.png"),
+            ImageSlot::new(280, 600, "word/media/2.png"),
+        ];
+        let doc = layout_document(
+            &flows,
+            sect.unwrap().setup,
+            &image_map,
+            images,
+            None,
+            &ctx,
+            &approx_measure,
+        );
+        assert_eq!(
+            doc.len(),
+            1,
+            "两张并排图片应在同一页，实际 {} 页",
+            doc.len()
+        );
+        let blocks = &doc.page(0).unwrap().blocks;
+        assert_eq!(blocks.len(), 2, "同页应有两张图片块");
+        let (Block::Image(i1), Block::Image(i2)) = (&blocks[0], &blocks[1]) else {
+            panic!("期望两个 Image 块");
+        };
+        assert_eq!(i1.rect.y, i2.rect.y, "并排图片应在同一水平行");
+        assert!(i2.rect.x >= i1.rect.right(), "第二张应在第一张右侧");
+        assert_eq!(i1.rect.y, 48, "图片上方不应留出空段空气行");
+    }
+
+    #[test]
+    fn full_height_image_only_paragraph_stays_on_one_page() {
+        let document = r#"<w:document><w:body>
+            <w:p><w:r><w:drawing><wp:inline><wp:extent cx="4762500" cy="6667500"/>
+              <a:blip r:embed="rId1"/></wp:inline></w:drawing></w:r></w:p>
+            <w:sectPr>
+              <w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/>
+              <w:pgMar w:left="720" w:right="720" w:top="720" w:bottom="720"/>
+            </w:sectPr>
+          </w:body></w:document>"#;
+        let ctx = Ctx::empty();
+        let (flows, sect) = parse_flows(document, &ctx);
+        let mut image_map = HashMap::new();
+        image_map.insert("rId1".to_string(), 0);
+        let images = vec![ImageSlot::new(500, 700, "word/media/1.png")];
+        let doc = layout_document(
+            &flows,
+            sect.unwrap().setup,
+            &image_map,
+            images,
+            None,
+            &ctx,
+            &approx_measure,
+        );
+        assert_eq!(doc.len(), 1, "满页图片不应被空段顶到第 2 页");
     }
 }

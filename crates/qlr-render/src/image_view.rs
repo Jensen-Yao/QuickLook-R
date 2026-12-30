@@ -14,7 +14,9 @@ use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
 
+use image::ImageDecoder as _;
 use image::imageops::FilterType;
+use image::metadata::Orientation;
 
 /// 整图解码的像素上限：TIFF/GIF/BMP/WebP 等走 `render_via_image` 会**整图**解码，
 /// 解码结果按 RGB(3B/px) 起算、缓存分支再 `to_rgba8`(4B/px)，瞬时峰值能到 ~7B/px。
@@ -190,6 +192,12 @@ fn render_jpeg_scaled(
     let info = decoder
         .info()
         .ok_or_else(|| Error::Message("JPEG 没有尺寸信息".to_string()))?;
+    // 含旋转/镜像 EXIF 标记时退回通用解码路径，由 `apply_orientation` 统一修正方向与开窗比例。
+    if !matches!(exif_orientation(path), Orientation::NoTransforms) {
+        return Err(Error::Message(
+            "JPEG 含 EXIF 方向变换，转交通用解码".to_string(),
+        ));
+    }
     let (src_w, src_h) = (info.width as u32, info.height as u32);
     let (want_w, want_h) =
         render_target_size(src_w.max(1), src_h.max(1), max_width, max_height, upscale);
@@ -197,7 +205,10 @@ fn render_jpeg_scaled(
     // `scale` 只会挑"不小于请求尺寸"的 1/2^n 档，并把**实际解出的尺寸**还给我们：
     // 这个尺寸既是缓存的分档标签，也是下一步盒式缩放的源尺寸。
     let (dw, dh) = decoder
-        .scale(want_w as u16, want_h as u16)
+        .scale(
+            want_w.min(u16::MAX as u32) as u16,
+            want_h.min(u16::MAX as u32) as u16,
+        )
         .map_err(|e| Error::Message(format!("设置 JPEG 缩放失败：{e}")))?;
     let (mut dw, mut dh) = (u32::from(dw), u32::from(dh));
 
@@ -235,6 +246,13 @@ fn render_jpeg_scaled(
         return Ok(Canvas::Bitmap(finish_rgba(
             &src.rgba, src.width, src.height, want_w, want_h,
         )?));
+    }
+
+    if u64::from(dw) * u64::from(dh) > MAX_IMAGE_PIXELS {
+        return Err(Error::Message(format!(
+            "JPEG 缩放后尺寸仍过大（{dw}x{dh}，上限 {MAX_IMAGE_PIXELS} 像素）：{}",
+            crate::display_name(path)
+        )));
     }
 
     let pixels = decoder
@@ -326,7 +344,31 @@ fn finish_rgba(rgba: &[u8], dw: u32, dh: u32, want_w: u32, want_h: u32) -> Resul
     ))
 }
 
-/// 只读文件头拿图片原始像素尺寸（**不解码像素**）。
+/// 只读 EXIF 方向标记（失败视为无变换）。
+fn exif_orientation(path: &Path) -> Orientation {
+    let Ok(reader) = image::ImageReader::open(path) else {
+        return Orientation::NoTransforms;
+    };
+    let Ok(reader) = reader.with_guessed_format() else {
+        return Orientation::NoTransforms;
+    };
+    let Ok(mut decoder) = reader.into_decoder() else {
+        return Orientation::NoTransforms;
+    };
+    decoder.orientation().unwrap_or(Orientation::NoTransforms)
+}
+
+fn swaps_axes(o: Orientation) -> bool {
+    matches!(
+        o,
+        Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH
+    )
+}
+
+/// 只读文件头拿图片原始像素尺寸（**不解码像素**，并按 EXIF 方向修正 90°/270° 宽高）。
 ///
 /// 开窗时用它在"原始尺寸"下决定窗口大小；读失败返回 `None`（调用方退回按比例开窗）。
 pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
@@ -337,9 +379,13 @@ pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
         .ok()?
         .with_guessed_format()
         .ok()?;
-    let (w, h) = reader.into_dimensions().ok()?;
+    let mut decoder = reader.into_decoder().ok()?;
+    let (mut w, mut h) = decoder.dimensions();
     if w == 0 || h == 0 {
         return None;
+    }
+    if swaps_axes(decoder.orientation().unwrap_or(Orientation::NoTransforms)) {
+        std::mem::swap(&mut w, &mut h);
     }
     Some((w, h))
 }
@@ -349,6 +395,15 @@ pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
 /// `image` 不解 8BPS 容器，这里用 `psd` crate 解出扁平化的 RGBA8（库已按图层顺序合成、
 /// 保留透明）。超过像素上限直接拒绝（release 是 `panic = "abort"`，不能对超大 PSD 硬解）。
 fn render_psd(path: &Path, max_width: u32, max_height: u32, upscale: bool) -> Result<Canvas> {
+    if let Some((sw, sh)) = psd_dimensions(path) {
+        let px = u64::from(sw) * u64::from(sh);
+        if px > MAX_IMAGE_PIXELS {
+            return Err(Error::Message(format!(
+                "PSD 尺寸过大（{sw}x{sh}，{px} 像素，上限 {MAX_IMAGE_PIXELS}）：{}",
+                crate::display_name(path)
+            )));
+        }
+    }
     let bytes = std::fs::read(path).map_err(|e| Error::Message(format!("打不开 PSD：{e}")))?;
     crate::cancel::checkpoint()?;
     let psd =
@@ -431,9 +486,15 @@ fn render_via_image(path: &Path, max_width: u32, max_height: u32, upscale: bool)
         .with_guessed_format()
         .map_err(|e| Error::Message(format!("猜不出图片格式：{e}")))?;
 
-    let img = reader
-        .decode()
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|e| Error::Message(format!("创建图片解码器失败：{e}")))?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut img = image::DynamicImage::from_decoder(decoder)
         .map_err(|e| Error::Message(format!("解码失败：{e}")))?;
+    if !matches!(orientation, Orientation::NoTransforms) {
+        img.apply_orientation(orientation);
+    }
     // 解码是最贵的一段（大图几十~几百毫秒），解完先问一句"还要不要"，
     // 免得用户已经换文件了还在做缩放和转 RGBA。
     crate::cancel::checkpoint()?;

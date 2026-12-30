@@ -637,6 +637,15 @@ mod fallback {
 
     impl Img {
         fn new(w: usize, h: usize, background: Option<[u8; 4]>) -> Self {
+            const MAX_FALLBACK_SIDE: usize = 8192;
+            const MAX_FALLBACK_PIXELS: usize = 25_000_000;
+            let mut w = w.clamp(1, MAX_FALLBACK_SIDE);
+            let mut h = h.clamp(1, MAX_FALLBACK_SIDE);
+            if w.saturating_mul(h) > MAX_FALLBACK_PIXELS {
+                let s = (MAX_FALLBACK_PIXELS as f64 / (w as f64 * h as f64)).sqrt();
+                w = ((w as f64 * s).floor() as usize).max(1);
+                h = ((h as f64 * s).floor() as usize).max(1);
+            }
             let bg = match background {
                 Some([b, g, r, a]) => [
                     r as f32 / 255.0,
@@ -1384,7 +1393,7 @@ mod fallback {
                 _ => None,
             };
         }
-        if t.len() > 4 && t[..4].eq_ignore_ascii_case("rgb(") {
+        if t.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("rgb(")) {
             let inner = t[4..].trim_end_matches(')');
             let parts: Vec<&str> = inner.split([',', ' ']).filter(|s| !s.is_empty()).collect();
             if parts.len() < 3 {

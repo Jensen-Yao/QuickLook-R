@@ -534,7 +534,7 @@ pub(crate) fn trace_jpeg_fallback(path: &Path, err: &Error) {
     qlr_core::log_debug!(
         "render",
         "JPEG 缩放解码失败，退回通用路径：{err}（{}）",
-        path.display()
+        display_name(path)
     );
 }
 

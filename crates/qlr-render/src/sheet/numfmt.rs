@@ -155,6 +155,19 @@ impl NumFormat {
         }
     }
 
+    /// 当前值在该格式下是否走日期/时间渲染（供 `date1904` 纪元偏移判定）。
+    pub(crate) fn is_date_for(&self, v: f64) -> bool {
+        let negative = v.is_sign_negative() && v != 0.0;
+        let section = if v == 0.0 {
+            &self.zero
+        } else if negative {
+            &self.neg
+        } else {
+            &self.pos
+        };
+        matches!(section, Section::Date(_))
+    }
+
     /// 数值 → 显示文本。
     pub(crate) fn render(&self, v: f64) -> String {
         let negative = v.is_sign_negative() && v != 0.0;
@@ -637,22 +650,21 @@ fn group_thousands(s: &str) -> String {
 }
 
 pub(crate) fn scientific(v: f64, decimals: u8) -> String {
-    if v == 0.0 {
+    if v == 0.0 || !v.is_finite() {
         return format!("{:.*}E+00", usize::from(decimals), 0.0);
     }
-    let mut exp = v.abs().log10().floor() as i32;
-    let mut mant = v / 10f64.powi(exp);
-    if mant.abs() >= 10.0 {
-        mant /= 10.0;
-        exp += 1;
-    }
-    let mut digits = format!("{:.*}", usize::from(decimals), mant.abs());
+    // 借用标准库 `{:.*e}` 做精确十进制转换，既避免 `10f64.powi(-310)` 下溢成 inf，
+    // 也避免连乘/连除 10.0 在 `1e-12` 上产生 `9.999999999999999E-13` 的浮点漂移。
+    let raw = format!("{:.*e}", usize::from(decimals), v.abs());
+    let (mant_s, exp_s) = raw.split_once('e').unwrap_or((raw.as_str(), "0"));
+    let mut digits = mant_s.to_string();
     trim_trailing_zeros(&mut digits);
+    let exp = exp_s.parse::<i32>().unwrap_or(0);
     format!(
         "{}{digits}E{}{:02}",
         if v < 0.0 { "-" } else { "" },
         if exp < 0 { '-' } else { '+' },
-        exp.abs()
+        exp.unsigned_abs()
     )
 }
 
@@ -762,8 +774,9 @@ const WEEKDAYS_LONG: [&str; 7] = [
 ];
 
 fn render_date(v: f64, toks: &[DateTok]) -> String {
-    if !v.is_finite() || v < 0.0 {
-        // 负日期 / 非数：Excel 显示 `#####`，这里退回数字本身，信息量更大。
+    // 0..=2_958_465 对应 1900-01-01 ~ 9999-12-31；超大值避免 civil_from_days 溢出。
+    if !v.is_finite() || v < 0.0 || v > 2_958_465.0 {
+        // 负日期 / 非数 / 越界：Excel 显示 `#####`，这里退回数字本身，信息量更大。
         return general_number(v);
     }
     let days = v.trunc();

@@ -741,6 +741,11 @@ fn walk_bookmarks(
     out: &mut Vec<OutlineEntry>,
     seen: &mut usize,
 ) {
+    // 防止畸形/循环书签树导致栈溢出（release 为 panic=abort）。
+    const MAX_BOOKMARK_DEPTH: usize = 64;
+    if level > MAX_BOOKMARK_DEPTH {
+        return;
+    }
     while !cur.is_null() {
         if *seen >= 4000 {
             return;
@@ -760,12 +765,18 @@ fn walk_bookmarks(
         }
         if let Some(first_child) = api.bookmark_first_child {
             let child = unsafe { first_child(doc, cur) };
-            if !child.is_null() {
+            if !child.is_null() && child != cur {
                 walk_bookmarks(api, doc, pages, child, level + 1, out, seen);
             }
         }
         match api.bookmark_next_sibling {
-            Some(next) => cur = unsafe { next(doc, cur) },
+            Some(next) => {
+                let nxt = unsafe { next(doc, cur) };
+                if nxt == cur {
+                    break;
+                }
+                cur = nxt;
+            }
             None => break,
         }
     }

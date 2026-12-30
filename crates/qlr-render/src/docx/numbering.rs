@@ -69,6 +69,10 @@ fn parse_abstract_num(r: &mut Reader) -> Vec<NumberingLevel> {
                             .and_then(|v| v.parse::<usize>().ok())
                             .unwrap_or(levels.len());
                         let level = parse_lvl(r);
+                        // OOXML 规范只定义了 0..=8 级；恶意超大 ilvl 会导致无限分配 OOM。
+                        if ilvl >= 64 {
+                            continue;
+                        }
                         while levels.len() < ilvl {
                             levels.push(NumberingLevel {
                                 fmt: "decimal".into(),

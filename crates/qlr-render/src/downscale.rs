@@ -82,12 +82,22 @@ pub fn decode_png_boxed(path: &Path, dst_w: u32, dst_h: u32) -> Result<Option<Bi
     if dst_w as u32 >= src_w && dst_h as u32 >= src_h {
         return Ok(None);
     }
+    const MAX_STREAM_SIDE: u32 = 100_000;
+    const MAX_STREAM_OUT_PIXELS: usize = 50_000_000;
+    if src_w > MAX_STREAM_SIDE
+        || src_h > MAX_STREAM_SIDE
+        || dst_w
+            .checked_mul(dst_h)
+            .is_none_or(|p| p > MAX_STREAM_OUT_PIXELS)
+    {
+        return Ok(None);
+    }
 
     // 源列 → 目标列（一次算好，避免每行再做除法）。
     let map_x = column_map(src_w as usize, dst_w);
 
-    let mut sums = vec![0u32; dst_w * 4];
-    let mut counts = vec![0u32; dst_w];
+    let mut sums = vec![0u64; dst_w * 4];
+    let mut counts = vec![0u64; dst_w];
     let mut out = vec![0u8; dst_w * dst_h * 4];
 
     let mut y: u32 = 0;
@@ -139,8 +149,8 @@ fn accumulate_line(
     line: &[u8],
     channels: usize,
     map_x: &[u32],
-    sums: &mut [u32],
-    counts: &mut [u32],
+    sums: &mut [u64],
+    counts: &mut [u64],
 ) {
     for (x, &tx) in map_x.iter().enumerate() {
         let base = x * channels;
@@ -151,16 +161,16 @@ fn accumulate_line(
             _ => (line[base], line[base + 1], line[base + 2], line[base + 3]),
         };
         let t = tx as usize * 4;
-        sums[t] += r as u32;
-        sums[t + 1] += g as u32;
-        sums[t + 2] += b as u32;
-        sums[t + 3] += a as u32;
+        sums[t] += u64::from(r);
+        sums[t + 1] += u64::from(g);
+        sums[t + 2] += u64::from(b);
+        sums[t + 3] += u64::from(a);
         counts[tx as usize] += 1;
     }
 }
 
 /// 把累加器写成一行 RGBA（按计数取平均），没被覆盖到的列填不透明黑。
-fn flush_row(out: &mut [u8], dst_row: usize, sums: &[u32], counts: &[u32], dst_w: usize) {
+fn flush_row(out: &mut [u8], dst_row: usize, sums: &[u64], counts: &[u64], dst_w: usize) {
     let base = dst_row * dst_w * 4;
     for (tx, &n) in counts.iter().enumerate().take(dst_w) {
         let o = base + tx * 4;

@@ -142,7 +142,7 @@ pub fn sheet_layout(path: &Path) -> Option<(usize, usize)> {
     let zip = zip::ZipArchive::new(file).ok()?;
     let mut pkg = Package { zip, used: 0 };
     let workbook = pkg.read_optional("xl/workbook.xml").ok()??;
-    let (metas, active) = parse_workbook(&workbook);
+    let (metas, active, _date1904) = parse_workbook(&workbook);
     if metas.is_empty() {
         return None;
     }
@@ -164,7 +164,7 @@ fn parse_sheet_impl(path: &Path, explicit: Option<usize>) -> qlr_core::Result<Sh
 
     // ---- 工作簿骨架：sheet 名 + activeTab + rId→part ----
     let workbook = pkg.read_required("xl/workbook.xml")?;
-    let (mut metas, active) = parse_workbook(&workbook);
+    let (mut metas, active, date1904) = parse_workbook(&workbook);
     if metas.is_empty() {
         return Err(Error::msg(format!("工作簿里没有任何工作表（{name}）")));
     }
@@ -192,10 +192,11 @@ fn parse_sheet_impl(path: &Path, explicit: Option<usize>) -> qlr_core::Result<Sh
         Some(xml) => parse_theme(&xml),
         None => Theme::default(),
     };
-    let styles = match pkg.read_optional(&part_by_hint(&rels, "styles", "xl/styles.xml"))? {
+    let mut styles = match pkg.read_optional(&part_by_hint(&rels, "styles", "xl/styles.xml"))? {
         Some(xml) => parse_styles(&xml, &theme),
         None => StyleSheet::default(),
     };
+    styles.date1904 = date1904;
     let shared = match pkg.read_optional(&part_by_hint(
         &rels,
         "sharedStrings",
@@ -318,6 +319,9 @@ impl Package {
             return Err(Error::msg(format!("{name} 解压超过单条目上限")));
         }
         self.used = self.used.saturating_add(read as u64);
+        if self.used > MAX_TOTAL_BYTES {
+            return Err(Error::msg("xlsx 解压总量超过上限（疑似压缩炸弹）"));
+        }
         Ok(decode_xml(&buf))
     }
 
@@ -636,7 +640,7 @@ struct Rel {
     target: String,
 }
 
-fn parse_workbook(xml: &str) -> (Vec<SheetMeta>, usize) {
+fn parse_workbook(xml: &str) -> (Vec<SheetMeta>, usize, bool) {
     let mut sheets = Vec::new();
     let mut i = 0;
     while let Some(at) = find_tag(xml, i, "sheet") {
@@ -659,7 +663,11 @@ fn parse_workbook(xml: &str) -> (Vec<SheetMeta>, usize) {
         .and_then(|(inner, _, _)| attr(inner, "activeTab").and_then(parse_u32))
         .map(|v| v as usize)
         .unwrap_or(0);
-    (sheets, active)
+    let date1904 = find_tag(xml, 0, "workbookPr")
+        .and_then(|at| open_tag(xml, at))
+        .and_then(|(inner, _, _)| attr(inner, "date1904"))
+        .is_some_and(is_true);
+    (sheets, active, date1904)
 }
 
 fn parse_rels(xml: &str) -> Vec<Rel> {
@@ -901,6 +909,8 @@ struct StyleSheet {
     /// 和 `cellXfs` 是**两套东西**：`xf` 是"整格完整样式"，`dxf` 只描述"相对格子原有样式
     /// 的差异"，条件格式命中时才叠上去。绝大多数文件没有 `<dxfs>`，所以是空 `Vec`。
     dxfs: Vec<Dxf>,
+    /// 工作簿 `<workbookPr date1904="1"/>`（Mac Excel 1904 纪元：序列号需加 1462 天对齐 1900）。
+    date1904: bool,
 }
 
 impl Default for StyleSheet {
@@ -909,6 +919,7 @@ impl Default for StyleSheet {
             xfs: vec![XfCell::default()],
             fallback: XfCell::default(),
             dxfs: Vec::new(),
+            date1904: false,
         }
     }
 }
@@ -962,6 +973,7 @@ fn parse_styles(xml: &str, theme: &Theme) -> StyleSheet {
         xfs,
         fallback: XfCell::default(),
         dxfs: parse_dxfs(xml, theme),
+        date1904: false,
     }
 }
 
@@ -1412,15 +1424,19 @@ impl<R: Read> SheetWindow<R> {
         Ok(true)
     }
 
-    /// 找 `needle` 在 `buf[from..]` 的起点；当前 buffer 里没有就继续读，直到找到或 EOF。
+    /// 找 `needle` 在 `buf[from..]` 的起点；当前 buffer 里没有就继续读，只扫新增尾部避免 O(N²)。
     fn find(&mut self, from: usize, needle: &[u8]) -> Result<Option<usize>> {
+        let overlap = needle.len().saturating_sub(1);
+        let mut cursor = from;
         loop {
-            if let Some(rel) = find_bytes(self.buf.get(from..).unwrap_or(&[]), needle) {
-                return Ok(Some(from + rel));
+            if let Some(rel) = find_bytes(self.buf.get(cursor..).unwrap_or(&[]), needle) {
+                return Ok(Some(cursor + rel));
             }
             if self.eof {
                 return Ok(None);
             }
+            // 下次只需从上轮末尾回退 `needle.len() - 1` 字节继续扫，不会漏掉跨分块边界的匹配。
+            cursor = self.buf.len().saturating_sub(overlap).max(from);
             self.more()?;
         }
     }
@@ -1469,6 +1485,10 @@ fn parse_worksheet_stream<R: Read>(
             let text = decode_xml(&w.buf);
             return Ok(parse_worksheet(&text, shared, styles));
         };
+        // 避免 `<sheetData` 刚好落在 64 KB 分块末尾时 `get(at + 10)` 返回 None 误丢标签。
+        if at + 10 >= w.buf.len() {
+            let _ = w.more()?;
+        }
         if is_tag_boundary(w.buf.get(at + 10).copied()) {
             break at;
         }
@@ -1497,6 +1517,9 @@ fn parse_worksheet_stream<R: Read>(
             // 已读到的 `<row` 之前出现过 `</sheetData>` 就说明正文到头了。
             if find_bytes(&w.buf[..r_at], b"</sheetData>").is_some() {
                 break;
+            }
+            if r_at + 4 >= w.buf.len() {
+                let _ = w.more()?;
             }
             if !is_tag_boundary(w.buf.get(r_at + 4).copied()) {
                 w.drain(r_at + 1);
@@ -1808,7 +1831,7 @@ fn prev_col_reset(
                     "e" => Some(finish_text(decode_entities(raw))),
                     _ => {
                         numeric = true;
-                        Some(finish_text(number_cell_text(raw, &xf.fmt)))
+                        Some(finish_text(number_cell_text(raw, &xf.fmt, styles.date1904)))
                     }
                 };
             }
@@ -1847,8 +1870,8 @@ fn prev_col_reset(
     }
 }
 
-/// 数值单元格 → 文本（General 且原文干净时直通，省一次格式化）。
-fn number_cell_text(raw: &str, fmt: &NumFormat) -> String {
+/// 数值单元格 → 文本（General 且原文干净时直通，省一次格式化；`date1904` 纪元日期加 1462 天）。
+fn number_cell_text(raw: &str, fmt: &NumFormat, date1904: bool) -> String {
     let raw = raw.trim();
     if raw.is_empty() {
         return String::new();
@@ -1857,7 +1880,13 @@ fn number_cell_text(raw: &str, fmt: &NumFormat) -> String {
         return raw.to_string();
     }
     match raw.parse::<f64>() {
-        Ok(v) => fmt.render(v),
+        Ok(v) => {
+            if date1904 && fmt.is_date_for(v) {
+                fmt.render(v + 1462.0)
+            } else {
+                fmt.render(v)
+            }
+        }
         Err(_) => decode_entities(raw),
     }
 }
@@ -2758,6 +2787,7 @@ mod tests {
         assert_eq!(f.render(0.300_000_000_000_000_04), "0.3");
         assert_eq!(f.render(1e12), "1E+12");
         assert!(f.render(1e-12).contains("E-12"));
+        assert_eq!(f.render(1e-310), "1E-310");
         assert_eq!(f.render(f64::NAN), "NaN");
     }
 
@@ -2796,6 +2826,14 @@ mod tests {
             "2023-03-15 12:00:00"
         );
         assert_eq!(NumFormat::parse("d-mmm-yy").render(45_000.0), "15-Mar-23");
+        // date1904 纪元（Mac Excel）：0 -> 1904-01-01，与 1900 纪元相差 1462 天
+        assert_eq!(number_cell_text("0", &iso, true), "1904-01-01");
+        assert!(
+            parse_workbook(
+                r#"<workbook><workbookPr date1904="1"/><sheets><sheet name="S1" r:id="rId1"/></sheets></workbook>"#
+            )
+            .2
+        );
     }
 
     #[test]

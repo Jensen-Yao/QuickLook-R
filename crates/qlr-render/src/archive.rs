@@ -18,6 +18,10 @@ const MAX_CD_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ENTRIES: usize = 100_000;
 /// 单条目文件名最大长度（防畸形包把名字撑爆内存）。
 const MAX_NAME_LEN: usize = 4096;
+/// 最多跟踪的唯一目录前缀数（防畸形包用超深路径把 `BTreeSet` 撑成二次方内存）。
+const MAX_DIRS: usize = 50_000;
+/// 统计目录前缀时的最大层级（避免单个 2000 层路径产生 O(L²) 字符串拷贝）。
+const MAX_PREFIX_DEPTH: usize = 64;
 
 /// 中央目录里的一个条目。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -137,22 +141,24 @@ pub fn open(path: &Path) -> Result<Archive, String> {
         let is_dir = name.ends_with('/');
         let clean = name.trim_end_matches('/').to_string();
         if is_dir {
-            // 拥有型 String：不同压缩包之间不再累积泄漏（去重交给集合）。
-            dirs.insert(clean.clone());
+            if dirs.len() < MAX_DIRS {
+                dirs.insert(clean.clone());
+            }
         } else {
             archive.files += 1;
             archive.uncompressed += size;
-            // 文件所在的每一级目录都记上（打包器可能不写目录条目）。
-            let mut prefix = String::new();
-            let parts: Vec<&str> = clean.split('/').collect();
-            for part in parts.iter().take(parts.len().saturating_sub(1)) {
-                if !prefix.is_empty() {
-                    prefix.push('/');
+            // 文件所在的每一级目录都记上（打包器可能不写目录条目）；
+            // 限层级 + 集合上限，避免畸形深路径触发 O(L²) 内存膨胀。
+            if dirs.len() < MAX_DIRS {
+                for (level, (pos, _)) in clean.match_indices('/').enumerate() {
+                    if level >= MAX_PREFIX_DEPTH || dirs.len() >= MAX_DIRS {
+                        break;
+                    }
+                    let prefix = &clean[..pos];
+                    if !prefix.is_empty() && !dirs.contains(prefix) {
+                        dirs.insert(prefix.to_string());
+                    }
                 }
-                prefix.push_str(part);
-                // 只有新前缀才 leak：5000 个文件挤在同几级目录下时，
-                // 无条件 leak 会让泄漏量随条目数线性涨（KB～MB 级）。
-                dirs.insert(prefix.clone());
             }
         }
         let depth = clean.matches('/').count();

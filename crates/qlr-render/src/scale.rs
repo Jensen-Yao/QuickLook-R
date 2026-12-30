@@ -27,7 +27,9 @@ const FIX_ONE: u32 = 256;
 ///
 /// `src` 的长度必须等于 `sw * sh * 4`；不满足时返回 `None`（调用方走老路径）。
 pub fn scale_rgba_to_bgra(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Option<Bitmap> {
-    let need = sw as usize * sh as usize * 4;
+    let need = (sw as usize)
+        .checked_mul(sh as usize)
+        .and_then(|n| n.checked_mul(4))?;
     if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src.len() != need {
         return None;
     }
@@ -47,13 +49,14 @@ pub fn scale_rgba_to_bgra(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Opt
 /// 之所以照抄而不是"自己写个更合理的"：缩小方向的历史像素口径就是这套算术，
 /// 换了基线截图就不再逐字节一致。`ratio >= 1`（缩小）时 `hi > lo` 恒成立，区间是源列的一个划分。
 fn cover_ranges(dst_n: u32, src_n: u32) -> Vec<(u32, u32)> {
+    // 必须保留 `f32`：与 `image::imageops::thumbnail` 逐字节一致（见 `downscale_matches_image_crate`）。
     let ratio = src_n as f32 / dst_n as f32;
     (0..dst_n)
         .map(|i| {
             let lo_f = i as f32 * ratio;
             let hi_f = lo_f + ratio;
             let lo = (lo_f.ceil() as u32).clamp(0, src_n - 1);
-            let hi = (hi_f.ceil() as u32).clamp(lo, src_n);
+            let hi = (hi_f.ceil() as u32).clamp(lo.saturating_add(1), src_n);
             (lo, hi)
         })
         .collect()

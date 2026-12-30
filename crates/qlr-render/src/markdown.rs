@@ -209,13 +209,16 @@ fn layout_capped(
                 (text, LineStyle::Table)
             }
         } else if let Some(rest) = quote(line) {
-            (clip(&format!("▎ {}", inline(&rest))), LineStyle::Quote)
+            (
+                clip(&format!("▎ {}", inline(preclip(&rest)))),
+                LineStyle::Quote,
+            )
         } else if is_rule(line) {
             ("─".repeat(RULE_CHARS), LineStyle::Rule)
         } else if let Some(rest) = list_item(line) {
             (clip(&format!("• {}", task_marker(&rest))), LineStyle::List)
         } else {
-            (clip(&inline(line)), LineStyle::Normal)
+            (clip(&inline(preclip(line))), LineStyle::Normal)
         };
 
         out_text.push(text);
@@ -478,6 +481,15 @@ fn table_row(line: &str) -> Option<(String, bool)> {
         .collect::<Vec<_>>()
         .join(" │ ");
     Some((clip(&joined), false))
+}
+
+/// `inline()` 前先按宽松上限（4× `MAX_LINE_CHARS`）在字符边界截断，避免超长单行拖慢扫描。
+fn preclip(s: &str) -> &str {
+    let cap = MAX_LINE_CHARS.saturating_mul(4);
+    match s.char_indices().nth(cap) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
 }
 
 /// 单行长度上限，防止压缩成一行的 Markdown 把 GDI 撑爆。

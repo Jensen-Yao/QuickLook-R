@@ -162,16 +162,28 @@ fn fmt_float(v: f64) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-/// Excel 序列日期（自 1899-12-30 起的天数）→ `YYYY-MM-DD[ HH:MM:SS]`。
+/// Excel 序列日期（含 1900 闰年虫修正与午夜进位）→ `YYYY-MM-DD[ HH:MM:SS]`。
 fn excel_serial_to_string(v: f64) -> String {
-    if !v.is_finite() || v < 1.0 {
+    if !v.is_finite() || !(1.0..=2_958_465.0).contains(&v) {
         return fmt_float(v);
     }
-    let days = v.floor() as i64;
-    let frac = v - days as f64;
-    // 1899-12-30 → 1970-01-01 相差 25569 天。
-    let (y, m, d) = civil_from_days(days - 25_569);
-    let secs = (frac * 86_400.0).round() as i64;
+    let days_f = v.floor();
+    let mut days = days_f as i64;
+    let mut secs = ((v - days_f) * 86_400.0).round() as i64;
+    if secs >= 86_400 {
+        secs -= 86_400;
+        days += 1;
+    }
+    let (y, m, d) = if days == 60 {
+        (1900, 2, 29)
+    } else {
+        let unix_days = if days < 61 {
+            days - 25_568
+        } else {
+            days - 25_569
+        };
+        civil_from_days(unix_days)
+    };
     if secs == 0 {
         format!("{y:04}-{m:02}-{d:02}")
     } else {

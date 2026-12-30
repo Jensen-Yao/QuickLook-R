@@ -45,18 +45,22 @@ pub fn render(path: &Path, head: bool) -> Result<Canvas> {
     let opf_dir = dirname(&opf_path);
 
     // 2) OPF → manifest(id→href) + spine(idref 顺序)
+    const MAX_SPINE_ITEMS: usize = 2_000;
     let opf = read_entry(&mut zip, &opf_path)?;
-    let mut manifest: Vec<(String, String)> = Vec::new();
+    let mut manifest: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for tag in find_tags(&opf, "item") {
         if let (Some(id), Some(href)) = (attr(tag, "id"), attr(tag, "href")) {
             let lower = href.to_ascii_lowercase();
             if lower.ends_with(".xhtml") || lower.ends_with(".html") || lower.ends_with(".htm") {
-                manifest.push((id, href));
+                manifest.entry(id).or_insert(href);
             }
         }
     }
     let mut spine: Vec<String> = Vec::new();
     for tag in find_tags(&opf, "itemref") {
+        if spine.len() >= MAX_SPINE_ITEMS {
+            break;
+        }
         if let Some(idref) = attr(tag, "idref") {
             spine.push(idref);
         }
@@ -69,7 +73,7 @@ pub fn render(path: &Path, head: bool) -> Result<Canvas> {
     let mut lines: Vec<String> = Vec::new();
     let mut styles: Vec<crate::canvas::LineStyle> = Vec::new();
     for idref in &spine {
-        let Some((_, href)) = manifest.iter().find(|(id, _)| id == idref) else {
+        let Some(href) = manifest.get(idref) else {
             continue;
         };
         let full = join_path(&opf_dir, href);
@@ -116,17 +120,22 @@ pub fn render(path: &Path, head: bool) -> Result<Canvas> {
     }))
 }
 
-/// 读一个 zip part 成字符串（有单 part 大小上限，防 zip 炸弹）。
+/// 读一个 zip part 成字符串（带真实解压字节上限，防伪造头大小的 zip 炸弹）。
 fn read_entry(zip: &mut zip::ZipArchive<File>, name: &str) -> Result<String> {
-    let mut f = zip
+    let f = zip
         .by_name(name)
         .map_err(|e| Error::Message(format!("EPUB 缺少 {name}：{e}")))?;
     if f.size() > MAX_ENTRY_BYTES {
         return Err(Error::Message(format!("EPUB 里 {name} 过大")));
     }
     let mut buf = Vec::new();
-    f.read_to_end(&mut buf)
+    let read = f
+        .take(MAX_ENTRY_BYTES + 1)
+        .read_to_end(&mut buf)
         .map_err(|e| Error::Message(format!("读 EPUB 的 {name} 失败：{e}")))?;
+    if read as u64 > MAX_ENTRY_BYTES {
+        return Err(Error::Message(format!("EPUB 里 {name} 实际解压超过上限")));
+    }
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
