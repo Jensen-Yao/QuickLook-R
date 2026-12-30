@@ -60,15 +60,15 @@ fn render_image(path: &[u8], max_w: u32, max_h: u32) -> (u32, u32, Vec<u8>) {
     let seed = hash_path(path);
     let colors = palette(seed);
 
-    // 16:9 等比缩到宿主给的范围里；范围异常小时退回一个能看的最小尺寸。
-    let (max_w, max_h) = (max_w.max(64), max_h.max(64));
+    // 16:9 等比缩到宿主给的范围里；先夹到 4096 再算乘积，防极大参数 `w * 9` 溢出。
+    let (max_w, max_h) = (max_w.clamp(64, 4096), max_h.clamp(64, 4096));
     let mut w = max_w;
     let mut h = (w * 9 / 16).max(1);
     if h > max_h {
         h = max_h;
         w = (h * 16 / 9).max(1);
     }
-    let (w, h) = (w.min(4096), h.min(4096));
+    let (w, h) = (w.clamp(1, 4096), h.clamp(1, 4096));
 
     let mut rgba = vec![0u8; (w * h * 4) as usize];
     let bars = colors.len() as u32;

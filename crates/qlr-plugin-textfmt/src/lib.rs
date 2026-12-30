@@ -59,11 +59,9 @@ pub unsafe extern "C" fn qlr_plugin_text(
     let Some(lines) = text_outline(Path::new(text)) else {
         return RENDER_FAILED;
     };
-    let mut buffer = lines.join("\r\n").into_bytes();
-    buffer.shrink_to_fit();
-    let len = buffer.len();
-    let raw = buffer.as_mut_ptr();
-    std::mem::forget(buffer);
+    let boxed = lines.join("\r\n").into_bytes().into_boxed_slice();
+    let len = boxed.len();
+    let raw = Box::into_raw(boxed) as *mut u8;
     unsafe {
         *out_ptr = raw;
         *out_len = len;
@@ -80,7 +78,7 @@ pub unsafe extern "C" fn qlr_plugin_text_free(ptr: *mut u8, len: usize) {
         return;
     }
     unsafe {
-        drop(Vec::from_raw_parts(ptr, len, len));
+        drop(Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr, len)));
     }
 }
 
@@ -303,7 +301,7 @@ fn eml_outline(text: &str) -> Vec<String> {
     }
     out.push(String::new());
 
-    let decoded = decode_mime_body(body, &headers);
+    let decoded = decode_mime_body(body, &headers, 0);
     for line in decoded.lines().take(MAX_OUT_LINES) {
         out.push(line.trim_end().to_string());
     }
@@ -342,7 +340,12 @@ fn parse_headers(head: &str) -> Vec<(String, String)> {
     out
 }
 
-fn decode_mime_body(body: &str, headers: &[(String, String)]) -> String {
+const MAX_MIME_DEPTH: usize = 16;
+
+fn decode_mime_body(body: &str, headers: &[(String, String)], depth: usize) -> String {
+    if depth >= MAX_MIME_DEPTH {
+        return String::new();
+    }
     let cte = headers
         .iter()
         .find(|(k, _)| k == "content-transfer-encoding")
@@ -354,7 +357,7 @@ fn decode_mime_body(body: &str, headers: &[(String, String)]) -> String {
             if let Some((_, ct)) = headers.iter().find(|(k, _)| k == "content-type") {
                 if ct.to_ascii_lowercase().contains("multipart/") {
                     if let Some(boundary) = extract_boundary(ct) {
-                        if let Some(part) = first_text_part(body, &boundary) {
+                        if let Some(part) = first_text_part(body, &boundary, depth + 1) {
                             return part;
                         }
                     }
@@ -368,15 +371,20 @@ fn decode_mime_body(body: &str, headers: &[(String, String)]) -> String {
 fn extract_boundary(content_type: &str) -> Option<String> {
     for piece in content_type.split(';') {
         let piece = piece.trim();
-        if let Some(rest) = piece.strip_prefix("boundary=") {
-            return Some(rest.trim().trim_matches('"').to_string());
+        if let Some((k, v)) = piece.split_once('=')
+            && k.trim().eq_ignore_ascii_case("boundary")
+        {
+            return Some(v.trim().trim_matches('"').to_string());
         }
     }
     None
 }
 
-/// 从 multipart 正文里找出第一个 text/plain 部分并解码。
-fn first_text_part(body: &str, boundary: &str) -> Option<String> {
+/// 从 multipart 正文里找出第一个 text/plain 部分并解码（带递归深度上限）。
+fn first_text_part(body: &str, boundary: &str, depth: usize) -> Option<String> {
+    if depth >= MAX_MIME_DEPTH || boundary.is_empty() {
+        return None;
+    }
     let marker = format!("--{boundary}");
     for chunk in body.split(&marker) {
         let chunk = chunk.trim_start_matches(['\r', '\n']);
@@ -391,7 +399,7 @@ fn first_text_part(body: &str, boundary: &str) -> Option<String> {
             .map(|(_, v)| v.to_ascii_lowercase().contains("text/plain"))
             .unwrap_or(true);
         if is_text {
-            return Some(decode_mime_body(part_body, &headers));
+            return Some(decode_mime_body(part_body, &headers, depth));
         }
     }
     None
@@ -468,7 +476,11 @@ enum BVal {
     Dict(BTreeMap<String, BVal>),
 }
 
-fn parse_bencode(b: &[u8], i: &mut usize) -> Option<BVal> {
+fn parse_bencode(b: &[u8], i: &mut usize, depth: usize) -> Option<BVal> {
+    const MAX_BENCODE_DEPTH: usize = 64;
+    if depth > MAX_BENCODE_DEPTH {
+        return None;
+    }
     let c = *b.get(*i)?;
     match c {
         b'i' => {
@@ -485,7 +497,7 @@ fn parse_bencode(b: &[u8], i: &mut usize) -> Option<BVal> {
             *i += 1;
             let mut items = Vec::new();
             while *b.get(*i)? != b'e' {
-                items.push(parse_bencode(b, i)?);
+                items.push(parse_bencode(b, i, depth + 1)?);
             }
             *i += 1;
             Some(BVal::List(items))
@@ -494,11 +506,11 @@ fn parse_bencode(b: &[u8], i: &mut usize) -> Option<BVal> {
             *i += 1;
             let mut map = BTreeMap::new();
             while *b.get(*i)? != b'e' {
-                let key = match parse_bencode(b, i)? {
+                let key = match parse_bencode(b, i, depth + 1)? {
                     BVal::Str(k) => String::from_utf8_lossy(&k).into_owned(),
                     _ => return None,
                 };
-                let val = parse_bencode(b, i)?;
+                let val = parse_bencode(b, i, depth + 1)?;
                 map.insert(key, val);
             }
             *i += 1;
@@ -512,7 +524,7 @@ fn parse_bencode(b: &[u8], i: &mut usize) -> Option<BVal> {
                 .parse::<usize>()
                 .ok()?;
             let s0 = colon + 1;
-            let s1 = s0 + len;
+            let s1 = s0.checked_add(len)?;
             if s1 > b.len() {
                 return None;
             }
@@ -526,7 +538,7 @@ fn parse_bencode(b: &[u8], i: &mut usize) -> Option<BVal> {
 
 fn torrent_outline(bytes: &[u8]) -> Vec<String> {
     let mut i = 0;
-    let Some(BVal::Dict(top)) = parse_bencode(bytes, &mut i) else {
+    let Some(BVal::Dict(top)) = parse_bencode(bytes, &mut i, 0) else {
         return vec![
             "── Bittorrent 种子 ──".to_string(),
             "（无法解析 bencode，文件可能已损坏）".to_string(),
@@ -543,7 +555,9 @@ fn torrent_outline(bytes: &[u8]) -> Vec<String> {
     if let Some(BVal::Str(name)) = info.get("name") {
         out.push(format!("名称: {}", String::from_utf8_lossy(name)));
     }
-    if let Some(pl) = as_int(info.get("piece length")) {
+    if let Some(pl) = as_int(info.get("piece length"))
+        && pl >= 0
+    {
         out.push(format!("分块大小: {}", human_size(pl as u64)));
     }
 
@@ -553,7 +567,7 @@ fn torrent_outline(bytes: &[u8]) -> Vec<String> {
         for f in fs {
             if let BVal::Dict(fd) = f {
                 let len = as_int(fd.get("length")).unwrap_or(0).max(0) as u64;
-                total += len;
+                total = total.saturating_add(len);
                 files.push(format!(
                     "{}  ({})",
                     as_path(fd.get("path")),
@@ -641,8 +655,22 @@ fn lnk_outline(bytes: &[u8]) -> Vec<String> {
     let mut off = header_size.min(bytes.len());
     let mut target = String::new();
 
-    // HasLinkInfo
+    // [MS-SHLLINK]: 0x01 = HasLinkTargetIDList（需先跳过 IDList）；0x02 = HasLinkInfo。
     if flags & 0x1 != 0 {
+        let Some(id_list_size) = u16le(bytes, off).map(|v| v as usize) else {
+            return vec![
+                "── Windows 快捷方式 ──".to_string(),
+                "（IDList 截断）".to_string(),
+            ];
+        };
+        off = match off.checked_add(2).and_then(|n| n.checked_add(id_list_size)) {
+            Some(next) if next <= bytes.len() => next,
+            _ => bytes.len(),
+        };
+    }
+
+    // HasLinkInfo
+    if flags & 0x2 != 0 {
         if let Some((path, next)) = parse_link_info(bytes, off) {
             target = path;
             off = next;

@@ -286,7 +286,7 @@ unsafe fn draw_sample(path: &Path, meta: &FontMeta, max_w: u32, max_h: u32) -> (
         fonts.push(f_info);
 
         let title = format!("{} · 字体样张", meta.family);
-        SelectObject(mem, HGDIOBJ(f_title.0));
+        let old_font = SelectObject(mem, HGDIOBJ(f_title.0));
         SetTextColor(mem, COLORREF(0x0020_2020));
         let _ = TextOutW(mem, 24, 20, &title.encode_utf16().collect::<Vec<u16>>());
 
@@ -338,6 +338,7 @@ unsafe fn draw_sample(path: &Path, meta: &FontMeta, max_w: u32, max_h: u32) -> (
             dst[3] = 255;
         }
 
+        let _ = SelectObject(mem, old_font);
         let _ = SelectObject(mem, old);
         let _ = DeleteObject(bitmap.into());
         for f in fonts {

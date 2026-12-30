@@ -49,11 +49,9 @@ pub unsafe extern "C" fn qlr_plugin_text(
     let Some(lines) = tar_outline(Path::new(text)) else {
         return RENDER_FAILED;
     };
-    let mut buffer = lines.join("\r\n").into_bytes();
-    buffer.shrink_to_fit();
-    let len = buffer.len();
-    let raw = buffer.as_mut_ptr();
-    std::mem::forget(buffer);
+    let boxed = lines.join("\r\n").into_bytes().into_boxed_slice();
+    let len = boxed.len();
+    let raw = Box::into_raw(boxed) as *mut u8;
     unsafe {
         *out_ptr = raw;
         *out_len = len;
@@ -70,7 +68,7 @@ pub unsafe extern "C" fn qlr_plugin_text_free(ptr: *mut u8, len: usize) {
         return;
     }
     unsafe {
-        drop(Vec::from_raw_parts(ptr, len, len));
+        drop(Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr, len)));
     }
 }
 
@@ -114,19 +112,24 @@ pub fn tar_outline_from_reader<R: Read>(mut r: R) -> Vec<String> {
     let mut long_name: Option<String> = None;
     let mut pax_path: Option<String> = None;
     let mut hdr = [0u8; 512];
+    const MAX_HEADERS: usize = 20_000;
+    let mut headers_seen = 0usize;
 
     loop {
-        if entries.len() >= MAX_ENTRIES {
+        if entries.len() >= MAX_ENTRIES || headers_seen >= MAX_HEADERS {
             entries.push(format!("… 超过 {MAX_ENTRIES} 项，其余省略"));
             break;
         }
+        headers_seen += 1;
         if r.read_exact(&mut hdr).is_err() {
             break;
         }
         if hdr.iter().all(|&b| b == 0) {
             break; // 结束块
         }
-        let size = parse_size(&hdr[124..136]).unwrap_or(0);
+        let Some(size) = parse_size(&hdr[124..136]) else {
+            break;
+        };
         if size > (1u64 << 40) {
             break; // 明显畸形
         }
@@ -134,16 +137,20 @@ pub fn tar_outline_from_reader<R: Read>(mut r: R) -> Vec<String> {
         let raw_name = parse_str(&hdr[0..100]);
         let prefix = parse_str(&hdr[345..500]);
 
-        // 长名字（GNU 'L'）与 PAX（'x'）单独读数据块，不当作条目。
+        // 长名字（GNU 'L'）与 PAX（'x' / 'g'）单独读数据块，但也计入总头数防无限循环。
         if typeflag == b'L' {
-            long_name = read_data_string(&mut r, size);
+            long_name = read_data_bytes(&mut r, size).map(|b| {
+                let end = b.iter().position(|&x| x == 0).unwrap_or(b.len());
+                String::from_utf8_lossy(&b[..end]).into_owned()
+            });
             continue;
         }
         if typeflag == b'x' || typeflag == b'g' {
-            if let Some(data) = read_data_string(&mut r, size) {
-                if let Some(p) = pax_extract(&data, "path") {
-                    pax_path = Some(p);
-                }
+            if let Some(data) = read_data_bytes(&mut r, size)
+                && typeflag == b'x'
+                && let Some(p) = pax_extract(&data, b"path")
+            {
+                pax_path = Some(p);
             }
             continue;
         }
@@ -153,7 +160,9 @@ pub fn tar_outline_from_reader<R: Read>(mut r: R) -> Vec<String> {
         } else {
             raw_name
         };
-        let full = long_name.take().or_else(|| pax_path.take()).unwrap_or(full);
+        let gn = long_name.take();
+        let px = pax_path.take();
+        let full = gn.or(px).unwrap_or(full);
 
         match typeflag {
             b'5' => entries.push(format!("d  {}/", full.trim_end_matches('/'))),
@@ -179,8 +188,8 @@ pub fn tar_outline_from_reader<R: Read>(mut r: R) -> Vec<String> {
     out
 }
 
-/// 读 `size` 字节作为文本（去尾部 NUL/空白），然后跳过对齐填充。
-fn read_data_string<R: Read>(r: &mut R, size: u64) -> Option<String> {
+/// 读 `size` 字节原始数据，然后跳过对齐填充（不做 lossy UTF-8 替换，避免破坏 PAX 字节长度）。
+fn read_data_bytes<R: Read>(r: &mut R, size: u64) -> Option<Vec<u8>> {
     if size > MAX_LONGNAME {
         skip_data(r, size);
         return None;
@@ -190,15 +199,14 @@ fn read_data_string<R: Read>(r: &mut R, size: u64) -> Option<String> {
         return None;
     }
     skip_padding(r, size);
-    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    Some(String::from_utf8_lossy(&buf[..end]).into_owned())
+    Some(buf)
 }
 
 fn skip_data<R: Read>(r: &mut R, size: u64) {
     let mut left = size;
-    let mut buf = [0u8; 512];
+    let mut buf = [0u8; 8192];
     while left > 0 {
-        let take = left.min(512) as usize;
+        let take = left.min(buf.len() as u64) as usize;
         if r.read_exact(&mut buf[..take]).is_err() {
             return;
         }
@@ -218,10 +226,14 @@ fn skip_padding<R: Read>(r: &mut R, size: u64) {
 /// tar 头里的八进制数字字段，可能被空格 / NUL 包围；GNU 大文件用 base-256（最高位置 1）。
 fn parse_size(field: &[u8]) -> Option<u64> {
     if field.first().is_some_and(|b| b & 0x80 != 0) {
+        // 拒绝负数（次高位为 1）或超出 u64 范围的 base-256 值。
+        if field[0] & 0x40 != 0 {
+            return None;
+        }
         let mut value: u64 = 0;
         for (i, &b) in field.iter().enumerate() {
             let b = if i == 0 { b & 0x7f } else { b };
-            value = (value << 8) | u64::from(b);
+            value = value.checked_shl(8)?.checked_add(u64::from(b))?;
         }
         return Some(value);
     }
@@ -242,18 +254,23 @@ fn parse_str(field: &[u8]) -> String {
     String::from_utf8_lossy(&field[..end]).into_owned()
 }
 
-/// 从 PAX 扩展头里取某个记录（`<len> <key>=<value>\n`）。
-fn pax_extract(data: &str, key: &str) -> Option<String> {
+/// 从 PAX 扩展头原始字节里取某个记录（`<len> <key>=<value>\n`），绝不按 UTF-8 偏移切片。
+fn pax_extract(data: &[u8], key: &[u8]) -> Option<String> {
     let mut rest = data;
     while !rest.is_empty() {
-        let space = rest.find(' ')?;
-        let len: usize = rest[..space].parse().ok()?;
-        if len == 0 || len > rest.len() {
+        let space = rest.iter().position(|&b| b == b' ')?;
+        let len: usize = std::str::from_utf8(&rest[..space]).ok()?.parse().ok()?;
+        let val_start = space.checked_add(1)?;
+        if len < val_start || len > rest.len() {
             return None;
         }
-        let record = &rest[space + 1..len];
-        if let Some(value) = record.strip_prefix(&format!("{key}=")) {
-            return Some(value.trim_end_matches('\n').to_string());
+        let record = &rest[val_start..len];
+        if record.len() > key.len() && &record[..key.len()] == key && record[key.len()] == b'=' {
+            let mut value = &record[key.len() + 1..];
+            while let Some(stripped) = value.strip_suffix(b"\n") {
+                value = stripped;
+            }
+            return Some(String::from_utf8_lossy(value).into_owned());
         }
         rest = &rest[len..];
     }

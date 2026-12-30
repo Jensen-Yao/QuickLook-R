@@ -82,11 +82,9 @@ pub unsafe extern "C" fn qlr_plugin_text(
         return RENDER_FAILED;
     };
     let joined = lines.join("\r\n");
-    let mut buffer = joined.into_bytes();
-    buffer.shrink_to_fit();
-    let len = buffer.len();
-    let raw = buffer.as_mut_ptr();
-    std::mem::forget(buffer);
+    let boxed = joined.into_bytes().into_boxed_slice();
+    let len = boxed.len();
+    let raw = Box::into_raw(boxed) as *mut u8;
     unsafe {
         *out_ptr = raw;
         *out_len = len;
@@ -103,7 +101,7 @@ pub unsafe extern "C" fn qlr_plugin_text_free(ptr: *mut u8, len: usize) {
         return;
     }
     unsafe {
-        drop(Vec::from_raw_parts(ptr, len, len));
+        drop(Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr, len)));
     }
 }
 
@@ -450,14 +448,33 @@ fn worksheet_names<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> Vec<Stri
 }
 
 /// 把 `<w:t>文字</w:t>` 这类结构里的文字抽出来，段落之间用 `\n` 分开。
+/// 若 `open` 不以 `>` 结尾，会校验紧随字节必须是 `>` / 空白 / `/`，避免 `<w:t` 误匹配 `<w:tbl>`。
 fn extract_between(xml: &str, open: &str, close: &str) -> String {
     let mut out = String::new();
     let mut rest = xml;
+    let check_boundary = !open.ends_with('>');
     while let Some(start) = rest.find(open) {
-        rest = &rest[start + open.len()..];
-        // `<w:t xml:space="preserve">` 这种要跳过标签自己的属性。
-        if let Some(gt) = rest.find('>') {
+        let after = &rest[start + open.len()..];
+        if check_boundary
+            && !matches!(
+                after.as_bytes().first(),
+                Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')
+            )
+        {
+            rest = after;
+            continue;
+        }
+        rest = after;
+        if check_boundary {
+            // `<w:t xml:space="preserve">` 这种要跳过标签自己的属性；自闭合 `<w:t/>` 直接跳过。
+            let Some(gt) = rest.find('>') else {
+                break;
+            };
+            let is_empty = rest[..gt].trim_end().ends_with('/');
             rest = &rest[gt + 1..];
+            if is_empty {
+                continue;
+            }
         }
         let Some(end) = rest.find(close) else {
             break;
@@ -590,8 +607,8 @@ fn entry_list<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> Vec<String> {
             continue;
         };
         if !entry.is_dir() {
-            unpacked += entry.size();
-            packed += entry.compressed_size();
+            unpacked = unpacked.saturating_add(entry.size());
+            packed = packed.saturating_add(entry.compressed_size());
         }
         let name = entry.name().to_string();
         // 目录数按"路径里出现过的目录"算：很多打包工具（python zipfile 等）
@@ -626,8 +643,8 @@ fn tree_lines(items: &[(String, u64)]) -> Vec<String> {
     sorted.sort_by_key(|(name, _)| name.to_lowercase());
 
     let mut out: Vec<String> = Vec::new();
-    let mut seen_dirs: Vec<String> = Vec::new();
-    for (path, size) in sorted {
+    let mut seen_dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
+    'outer: for (path, size) in sorted {
         let mut parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
         if parts.is_empty() {
             continue;
@@ -635,18 +652,21 @@ fn tree_lines(items: &[(String, u64)]) -> Vec<String> {
         // 目录条目（以 / 结尾）自己就是最后一段；文件条目最后一段是文件名。
         let name = parts.pop().unwrap_or_default();
         let depth = parts.len();
-        // 逐层补出目录行：第一次遇到某层才打印。
+        // 逐层补出目录行：第一次遇到某层才打印（受 `MAX_LINES` 约束，避免海量目录撑爆输出）。
         for level in 0..depth {
             let prefix = parts[..=level].join("/");
-            if seen_dirs.iter().any(|seen| seen == &prefix) {
+            if !seen_dirs.insert(prefix) {
                 continue;
             }
-            seen_dirs.push(prefix);
             out.push(clip(&format!(
                 "{}▸ {}/",
                 "    ".repeat(level),
                 parts[level]
             )));
+            if out.len() >= MAX_LINES {
+                out.push("…（条目太多，只显示开头这些）".to_string());
+                break 'outer;
+            }
         }
         // 目录条目本身不再单独出一行（上面已经有 `▸ 名字/`）。
         if path.ends_with('/') {
@@ -750,6 +770,7 @@ fn draw_card(path: &Path, lines: &[String], max_w: u32, max_h: u32) -> (u32, u32
             .unwrap_or_else(|| path.to_string_lossy().into_owned())
             .encode_utf16()
             .collect();
+        let face_w: Vec<u16> = face.encode_utf16().chain(std::iter::once(0)).collect();
         let font_title = CreateFontW(
             -22,
             0,
@@ -764,7 +785,7 @@ fn draw_card(path: &Path, lines: &[String], max_w: u32, max_h: u32) -> (u32, u32
             CLIP_DEFAULT_PRECIS,
             DEFAULT_QUALITY,
             DEFAULT_PITCH.0 as u32,
-            windows::core::PCWSTR(face.encode_utf16().collect::<Vec<u16>>().as_ptr()),
+            windows::core::PCWSTR(face_w.as_ptr()),
         );
         let font_body = CreateFontW(
             -16,
@@ -780,18 +801,25 @@ fn draw_card(path: &Path, lines: &[String], max_w: u32, max_h: u32) -> (u32, u32
             CLIP_DEFAULT_PRECIS,
             DEFAULT_QUALITY,
             DEFAULT_PITCH.0 as u32,
-            windows::core::PCWSTR(face.encode_utf16().collect::<Vec<u16>>().as_ptr()),
+            windows::core::PCWSTR(face_w.as_ptr()),
         );
 
+        let mut old_font: Option<HGDIOBJ> = None;
         let mut y = 24i32;
         if !font_title.0.is_null() {
-            SelectObject(mem, HGDIOBJ(font_title.0));
+            let prev = SelectObject(mem, HGDIOBJ(font_title.0));
+            if old_font.is_none() {
+                old_font = Some(prev);
+            }
             SetTextColor(mem, windows::Win32::Foundation::COLORREF(0x0020_2020));
             let _ = TextOutW(mem, 24, y, &title);
             y += 34;
         }
         if !font_body.0.is_null() {
-            SelectObject(mem, HGDIOBJ(font_body.0));
+            let prev = SelectObject(mem, HGDIOBJ(font_body.0));
+            if old_font.is_none() {
+                old_font = Some(prev);
+            }
             SetTextColor(mem, windows::Win32::Foundation::COLORREF(0x0040_4040));
             let line_height = 22;
             for line in lines {
@@ -814,6 +842,9 @@ fn draw_card(path: &Path, lines: &[String], max_w: u32, max_h: u32) -> (u32, u32
             dst[3] = 255;
         }
 
+        if let Some(prev_font) = old_font {
+            let _ = SelectObject(mem, prev_font);
+        }
         let _ = SelectObject(mem, old);
         let _ = DeleteObject(bitmap.into());
         if !font_title.0.is_null() {
