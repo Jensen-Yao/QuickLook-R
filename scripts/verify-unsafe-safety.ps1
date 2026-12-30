@@ -1,4 +1,4 @@
-# unsafe SAFETY 守卫（纯静态）
+﻿# unsafe SAFETY 守卫（纯静态）
 #
 # 规则：非插件 crate 的生产代码里，凡是出现"危险构造"
 #   transmute / transmute_copy / from_raw_parts(_mut) / slice_from_raw_parts(_mut) /

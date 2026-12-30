@@ -35,7 +35,7 @@ foreach ($p in @($cargoPath, $readmePath, $formatPath)) {
 }
 
 $cargo  = Get-Content $cargoPath  -Raw
-$readme = Get-Content $readmePath -Raw
+$readme = Get-Content $readmePath -Raw -Encoding UTF8
 $fmt    = Get-Content $formatPath -Raw
 
 # ---- 真值 1：Cargo 版本 ----
