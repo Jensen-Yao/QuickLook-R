@@ -85,10 +85,19 @@ pub(crate) fn set_zoom_to(new: f32, old: f32, render: bool) {
     let Some((preview, path)) = with_state(|s| (s.preview, s.last_path.clone())) else {
         return;
     };
-    // 图片的 zoom 先夹进「窗口与位图同尺寸」的区间（见 `image_zoom_limits`）。
-    // 夹在写 `s.zoom` 之前，否则状态里会留下一个渲染不出来的值。
+    // 有自然尺寸的缩放格式先夹进「窗口与内容同尺寸」区间（无平移的 Word/PPT/SVG 也不空涨到 8×）。
     let new = match with_state(|s| s.base).unwrap_or(None) {
-        Some(base) if current_kind() == Some(format::Kind::Image) => {
+        Some(base)
+            if matches!(
+                current_kind(),
+                Some(
+                    format::Kind::Image
+                        | format::Kind::Document
+                        | format::Kind::Presentation
+                        | format::Kind::Svg
+                )
+            ) =>
+        {
             let (lo, hi) = image_zoom_limits(preview.raw(), base);
             new.clamp(lo, hi)
         }
@@ -124,7 +133,12 @@ pub(crate) fn set_zoom_to(new: f32, old: f32, render: bool) {
             // - 下限 = `min_window_w/h`（240×160 DIP）：缩到底只剩顶栏信息和一条内容。
             let work = window::work_area(preview.raw());
             let aspect = bw as f64 / bh.max(1) as f64;
-            let bar = media_bar(current_kind().unwrap_or(format::Kind::Unsupported));
+            let kind = current_kind();
+            let live_model = matches!(
+                kind,
+                Some(format::Kind::Document | format::Kind::Presentation)
+            );
+            let bar = media_bar(kind.unwrap_or(format::Kind::Unsupported));
             let (win_w, win_h) =
                 super::show::media_window_size(work, aspect, cw as i32, bar, reserve);
             if gpu {
@@ -153,16 +167,25 @@ pub(crate) fn set_zoom_to(new: f32, old: f32, render: bool) {
                 super::chrome::gpu_chrome_present(preview.raw(), false);
             } else {
                 window::resize_around_center(preview.raw(), win_w.max(1), win_h.max(1));
-                // 非 GPU（PDF/SVG/表格）：改完窗口排一帧真渲染，`zoom_preview` 期间先按旧位图拉伸。
-                with_state(|s| s.zoom_preview = true);
+                // Word/PPT 持有已解析模型且按宽度现画，不走异步重渲染，故不置 `zoom_preview`；
+                // PDF/SVG 改完窗口排一帧真渲染，`zoom_preview` 期间先按旧位图拉伸。
+                if !live_model {
+                    with_state(|s| s.zoom_preview = true);
+                }
             }
             (cw, ch)
         }
         None => view_size(preview.raw()),
     };
-    if render {
+    let live_model = matches!(
+        current_kind(),
+        Some(format::Kind::Document | format::Kind::Presentation)
+    );
+    if render && !live_model {
         if let Some(path) = path {
             let page = with_state(|s| s.page).unwrap_or(0);
+            // 缩放不是换文件：保留视图位置，PDF 缩放回 100% 时不跳回第 1 页。
+            with_state(|s| s.keep_view = true);
             request_render(&path, width, height, page);
         }
     }
@@ -243,6 +266,7 @@ pub(crate) fn scroll_clamp(current: usize, delta: isize, total: usize, rows: usi
 /// 30 行正文，加上状态行就是 `16 + 31*24 = 760 > 748` —— 最后一行被窗口裁掉半截，
 /// 用户看到的就是"md 和文本最后一行显示不全"。
 pub(crate) fn visible_rows(hwnd: HWND) -> usize {
+    let _zoom_guard = window::enter_text_zoom(hwnd);
     // 1.15.16 修：按**内容区**算，不能再按整个客户区。
     // 内容区已经扣掉顶栏（顶栏是窗口的一部分，但正文从它下面才开始），
     // 用客户区会多算顶栏那 1–2 行：状态行 + 正文比可见高度还高，
@@ -355,8 +379,12 @@ fn on_wheel_inner(delta: i32) {
     if notches == 0 {
         return;
     }
-    // 系统预览处理器接管时，滚轮归它（它自己有滚动条/翻页），我们不抢。
+    // 系统预览处理器接管时，滚轮归它（它自己有滚动条/翻页与 Ctrl+滚轮缩放），我们不抢。
     if forward_wheel_to_shell(delta as i16) {
+        return;
+    }
+    // Ctrl+滚轮：在预览窗口内统一缩放显示大小（文本改字号，图片/PDF/Word/PPT/SVG 改窗口与内容比例）。
+    if window::ctrl_down() && handle_ctrl_wheel(notches) {
         return;
     }
     // 压缩包列表（1.7.3）：按行滚。放在文本/位图前面——列表视图的内容不在 `CONTENT` 里，
@@ -1017,6 +1045,66 @@ pub(crate) fn bitmap_height() -> Option<i32> {
     }
 }
 
+/// Ctrl+滚轮的缩放分派结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CtrlWheelAction {
+    /// 文本/Markdown/HTML：调整字号（`window::set_text_zoom_permille`）。
+    TextZoom,
+    /// 图片/PDF/Word/PPT/SVG：调用 `wheel_zoom` 等比缩放窗口与内容。
+    ViewZoom,
+    /// 当前格式暂不拦截（如表格/列表/压缩包/未知）。
+    None,
+}
+
+/// 纯函数：按当前格式决定 Ctrl+滚轮动作（便于单测）。
+pub(crate) fn ctrl_wheel_action(kind: Option<format::Kind>, is_archive: bool) -> CtrlWheelAction {
+    if is_archive {
+        return CtrlWheelAction::None;
+    }
+    match kind {
+        Some(format::Kind::Text | format::Kind::Markdown | format::Kind::Html) => {
+            CtrlWheelAction::TextZoom
+        }
+        Some(
+            format::Kind::Image
+            | format::Kind::Pdf
+            | format::Kind::Document
+            | format::Kind::Presentation
+            | format::Kind::Svg,
+        ) => CtrlWheelAction::ViewZoom,
+        _ => CtrlWheelAction::None,
+    }
+}
+
+/// 滚轮档数 → 缩放倍率（一格 1.1×，与 `wheel_zoom` 同口径）。
+pub(crate) fn zoom_factor_for_notches(notches: isize) -> f32 {
+    if notches > 0 {
+        1.1_f32.powi(notches as i32)
+    } else if notches < 0 {
+        (1.0 / 1.1_f32).powi((-notches) as i32)
+    } else {
+        1.0
+    }
+}
+
+/// 处理预览窗内的 Ctrl+滚轮缩放；已消费返回 `true`。
+fn handle_ctrl_wheel(notches: isize) -> bool {
+    let is_archive = with_state(|s| s.surface == Some(backend::Surface::List)).unwrap_or(false);
+    match ctrl_wheel_action(current_kind(), is_archive) {
+        CtrlWheelAction::TextZoom => {
+            if let Some(preview) = preview_raw() {
+                super::chrome::adjust_text_zoom(preview, zoom_factor_for_notches(notches));
+            }
+            true
+        }
+        CtrlWheelAction::ViewZoom => {
+            wheel_zoom(notches);
+            true
+        }
+        CtrlWheelAction::None => false,
+    }
+}
+
 /// 滚轮缩放：一格（`WHEEL_DELTA`=120）放大 1.1 倍，负向缩小。
 ///
 /// 入参是**档数**（已经过 `take_wheel_notches` 的零头累积），不是原始 delta：
@@ -1060,15 +1148,12 @@ pub(crate) fn wheel_zoom(notches: isize) {
 }
 
 /// 图片缩放补间用的一次性高精度定时器 id（0 = 没在跑）。
-///
-/// 不用 `SetTimer`：2ms 的粒度它给不了（实测被卡到 20–31ms）。改用 winmm `timeSetEvent`
-/// 且**一次一约**——`zoom_anim_tick` 落完这一帧再约下一帧，忙的时候自动降频，不会积压成簇。
-static ZOOM_ANIM_TIMER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// 收掉补间定时器（不清 `Session::zoom_anim`；要连动画一起停的调用方自己清）。
+/// 收掉本窗口的补间定时器（不清 `Session::zoom_anim`；要连动画一起停的调用方自己清）。
 pub(crate) fn stop_zoom_anim_timer() {
-    let id = ZOOM_ANIM_TIMER.swap(0, std::sync::atomic::Ordering::Relaxed);
-    qlr_platform::video::stop_zoom_pacer(id);
+    let id = with_state(|s| std::mem::take(&mut s.zoom_anim_timer)).unwrap_or(0);
+    if id != 0 {
+        qlr_platform::video::stop_zoom_pacer(id);
+    }
 }
 
 /// 启动/替换一次图片缩放补间（2026-12-19 恢复）：480ms ease-out 到 `target`。
@@ -1108,7 +1193,7 @@ pub(crate) fn start_zoom_anim(target: f32) {
         });
     });
     // 已经在跑就不重置节奏（上一帧落完会自己约下一帧）。
-    if ZOOM_ANIM_TIMER.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+    if with_state(|s| s.zoom_anim_timer).unwrap_or(0) != 0 {
         return;
     }
     let Some(preview) = with_state(|s| s.preview) else {
@@ -1128,7 +1213,7 @@ pub(crate) fn start_zoom_anim(target: f32) {
         });
         return;
     }
-    ZOOM_ANIM_TIMER.store(id, std::sync::atomic::Ordering::Relaxed);
+    with_state(|s| s.zoom_anim_timer = id);
 }
 
 /// 补间的一帧（`WM_TIMER(TIMER_ZOOM_ANIM)`）：算这一步的缩放值 → 改窗口 + 提交整帧 →
@@ -1161,7 +1246,7 @@ pub(crate) fn zoom_anim_tick(hwnd: HWND) {
         super::session::ZOOM_ANIM_TICK_MS,
         super::session::TIMER_ZOOM_ANIM as u32,
     );
-    ZOOM_ANIM_TIMER.store(id, std::sync::atomic::Ordering::Relaxed);
+    with_state(|s| s.zoom_anim_timer = id);
 }
 
 /// 视频滚轮缩放（1.15.9）：按档改变**窗口**尺寸，画面随窗口等比缩放。
@@ -1244,7 +1329,7 @@ pub(crate) fn video_zoom(notches: isize) {
         let wr = window::window_rect(preview);
         let inset_w = (wr.right - wr.left) - cw;
         let inset_h = (wr.bottom - wr.top) - ch;
-        super::video_strip::pre_present(((nw - inset_w).max(1), (nh - inset_h).max(1)));
+        super::video_strip::pre_present(preview, ((nw - inset_w).max(1), (nh - inset_h).max(1)));
     }
     window::resize_around_center(preview, nw, nh);
     let t1 = window::now_ms();
@@ -1693,6 +1778,7 @@ pub(crate) fn finish_resize(edges: ResizeEdges) {
 /// 攒零头是必须的：`window::line_height()` = 24 px，鼠标一次只动 3–5 px，
 /// 每帧取整会让慢速拖动完全不动（体验上像"拖不动"）。
 pub(crate) fn scroll_text_by_pixels(pixels: i32) -> bool {
+    let _zoom_guard = preview_raw().map(window::enter_text_zoom);
     if !matches!(get_content().as_deref(), Some(Canvas::Text(_))) {
         return false;
     }
@@ -1890,10 +1976,11 @@ pub(crate) fn pan_by(dx: i32, dy: i32) {
         });
     } else {
         with_state(|s| {
-            let (bw, bh) = (
-                scaled(cw as u32, zoom) as i32,
-                scaled(ch as u32, zoom) as i32,
-            );
+            let (rw, rh) = match s.base {
+                Some((bw, bh)) => (bw, bh),
+                None => (cw as u32, ch as u32),
+            };
+            let (bw, bh) = (scaled(rw, zoom) as i32, scaled(rh, zoom) as i32);
             s.pan.0 = (s.pan.0 + dx * step_x).clamp(0, (bw - cw).max(0));
             s.pan.1 = (s.pan.1 + dy * step_y).clamp(0, (bh - ch).max(0));
         });
@@ -2148,11 +2235,12 @@ fn on_hotkey_view(vk: usize, pressed_at: u32) -> bool {
     // 音频/视频：空格 或 P = 播放/暂停（1.15.9 起空格不再关窗），左右键按设置步长快退/快进，
     // 上下键按设置步长调音量。
     if playback_active() {
+        let is_video = with_state(|s| s.video.is_some() || s.mpv.is_some()).unwrap_or(false);
         match vk as u32 {
             0x20 | 0x50 => {
-                // 空格：如果资源管理器里选中的已经是别的文件，交给下面的"打开/切换"逻辑，
-                // 否则视频一开就永远切不走（用户反馈"切换视频显示不出来"）。
-                if vk == 0x20 && video_selected_differs() {
+                // 仅视频在资源管理器选中项已切换时交给 `on_hotkey_toggle` 去切文件；
+                // 纯音频选区变化时仍应暂停/恢复，不能误关音频窗口。
+                if vk == 0x20 && is_video && video_selected_differs() {
                     return false;
                 }
                 playback_toggle();
@@ -2248,13 +2336,24 @@ fn on_hotkey_toggle(vk: usize, pressed_at: u32) {
     // 1.15.9：视频预览里空格已改为播放/暂停；按用户要求"只能点击 × 关闭窗口"，
     // 其它键（Esc 等）不再收起视频窗，避免误关。
     // 视频正在放、并且资源管理器选中的还是同一个文件时，空格只做播放/暂停；
-    // 选中项已经换成别的文件时放行到下面的 toggle，让空格能切换预览。
-    if playback_active()
-        && with_state(|s| s.video.is_some() || s.mpv.is_some()).unwrap_or(false)
-        && !video_selected_differs()
-    {
-        log_info!(SCOPE, "HOTKEY vk=0x{:02X} 视频预览中：仅顶栏 × 可关闭", vk);
-        return;
+    // 选中项已经换成别的文件时，直接切到新选中文件（而非只 hide_preview）。
+    if playback_active() && with_state(|s| s.video.is_some() || s.mpv.is_some()).unwrap_or(false) {
+        if !video_selected_differs() {
+            log_info!(SCOPE, "HOTKEY vk=0x{:02X} 视频预览中：仅顶栏 × 可关闭", vk);
+            return;
+        }
+        let found = selection::current_selection_for_hotkey();
+        if let Some(next) = found.first() {
+            log_info!(
+                SCOPE,
+                "HOTKEY vk=0x{:02X} 视频播放中切换至 {}",
+                vk,
+                next.display()
+            );
+            begin_request();
+            show_preview(Some(next.to_path_buf()));
+            return;
+        }
     }
     // 空格键在"窗口开着"时永远是收起当前预览（对齐 QuickLook 手感）；
     // 这条必须在选区查询之前判，否则资源管理器选中项一变就会跳到别的文件（m07902）。

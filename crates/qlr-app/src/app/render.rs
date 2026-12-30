@@ -222,7 +222,9 @@ pub(crate) fn check_render_hang() {
         return;
     };
     // 用户还停在这一帧上（代际没变 + 窗口开着）才值得重发，否则没必要白占一条新线程。
-    let requeue = with_state(|s| s.visible && s.render_gen == job.generation).unwrap_or(false);
+    let requeue = with_session(job.target, || {
+        with_state(|s| s.visible && s.render_gen == job.generation).unwrap_or(false)
+    });
     let (tx, epoch) = match spawn_render_worker(host.raw()) {
         Ok(pair) => pair,
         Err(e) => {
@@ -813,6 +815,10 @@ pub(crate) fn on_render_done() {
             }
         }
         Err(e) => {
+            // 若本次失败发生在 GPU 图片层模式下，必须先撤掉 GPU 层，
+            // 否则 `repaint()` 会在 GPU 分支早退，报错文字永远画不出来。
+            qlr_platform::image_layer::hide(preview.raw());
+            super::chrome::forget_gpu_chrome(preview.raw());
             set_content(None);
             // 失败后上一份内容的「总页数」还留在 state 里：`frame()` 会按 s.pages 画页码框，
             // `on_wheel_inner` 会走 `step_page` 拿旧 page 去 request_render 下一页，

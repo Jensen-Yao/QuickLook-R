@@ -25,54 +25,57 @@ pub(crate) fn sync(hwnd: HWND, chrome: &window::Chrome<'_>, pos_ms: u64, dur_ms:
         window::chrome_height()
     };
     let bar_h = window::video_bar_h();
-    if !strip_layer::is_active() && !strip_layer::show(hwnd, top_h.max(1), bar_h) {
+    if !strip_layer::is_active(hwnd) && !strip_layer::show(hwnd, top_h.max(1), bar_h) {
         return false;
     }
     // 换文件的挂起在这里解除：新文件的顶栏/进度条纹理马上就会上传（下面是同一次提交）。
-    strip_layer::resume();
+    strip_layer::resume(hwnd);
     if top_h > 0 {
         if let Some((w, h, bgra)) = window::chrome_to_bgra(hwnd, chrome) {
-            strip_layer::set_top(w, h, &bgra);
+            strip_layer::set_top(hwnd, w, h, &bgra);
         }
     } else {
-        strip_layer::clear_top();
+        strip_layer::clear_top(hwnd);
     }
     if let Some((w, h, bgra)) = window::progress_to_bgra(hwnd, pos_ms, dur_ms) {
-        strip_layer::set_bottom(w, h, &bgra);
+        strip_layer::set_bottom(hwnd, w, h, &bgra);
     }
-    strip_layer::present_at(view)
+    strip_layer::present_at(hwnd, view)
 }
 
 /// 播放中只推进度条（每秒数次）：不上传顶栏，也没有整窗重画。
 pub(crate) fn tick(hwnd: HWND, pos_ms: u64, dur_ms: u64) -> bool {
-    if !strip_layer::is_active() {
+    if !strip_layer::is_active(hwnd) {
         return false;
     }
     if let Some((w, h, bgra)) = window::progress_to_bgra(hwnd, pos_ms, dur_ms) {
-        if !strip_layer::set_bottom(w, h, &bgra) {
+        if !strip_layer::set_bottom(hwnd, w, h, &bgra) {
             return false;
         }
     }
     let rc = window::client_rect(hwnd);
-    strip_layer::present_at(((rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1)))
+    strip_layer::present_at(
+        hwnd,
+        ((rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1)),
+    )
 }
 
 /// 缩放前按**目标视口**提交：纹理不动、横向拉伸到新宽度，位置按新视口算好。
 ///
 /// 调用方随后 `resize_around_center` —— 窗口变大和浮层到位落在同一拍。
-pub(crate) fn pre_present(view: (i32, i32)) -> bool {
-    if !strip_layer::is_active() {
+pub(crate) fn pre_present(hwnd: HWND, view: (i32, i32)) -> bool {
+    if !strip_layer::is_active(hwnd) {
         return false;
     }
-    strip_layer::present_at((view.0.max(1), view.1.max(1)))
+    strip_layer::present_at(hwnd, (view.0.max(1), view.1.max(1)))
 }
 
-/// 关窗 / 换文件：丢掉浮层（交换链与 DComp 目标一起释放）。
-pub(crate) fn hide() {
-    if strip_layer::is_active() {
+/// 关窗 / 换文件：丢掉指定窗口的浮层（交换链与 DComp 目标一起释放）。
+pub(crate) fn hide(hwnd: HWND) {
+    if strip_layer::is_active(hwnd) {
         qlr_core::log_debug!(SCOPE, "释放视频浮层");
     }
-    strip_layer::hide();
+    strip_layer::hide(hwnd);
 }
 
 /// 换到另一个视频：窗口几何会变，先把旧浮层（旧标题、旧进度条）撤下来。
@@ -80,9 +83,9 @@ pub(crate) fn hide() {
 /// 不释放设备/交换链（重建要重开 D3D11，开窗会明显变慢），只是藏起来 + 挂起，
 /// 等新文件第一次 [`sync`] 时再连纹理一起回来。否则加载新视频的这几百毫秒里，
 /// 旧顶栏和旧进度条会停在新窗口上（用户报的"切换到另一个还有多进度条"）。
-pub(crate) fn suspend() -> bool {
-    if !strip_layer::is_active() {
+pub(crate) fn suspend(hwnd: HWND) -> bool {
+    if !strip_layer::is_active(hwnd) {
         return false;
     }
-    strip_layer::suspend()
+    strip_layer::suspend(hwnd)
 }

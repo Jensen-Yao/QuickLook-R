@@ -359,6 +359,18 @@ pub(crate) fn resolve(path: &Path, kind: format::Kind) -> Option<&'static dyn Pr
     if is_folder(path) {
         return Some(&ARCHIVE);
     }
+    // 扩展名不在内置表里（纯靠 `sniff()` 才被当成 Text/Image），若已有插件显式认领该扩展名
+    //（如 `.srt`/`.vtt`/`.ass`/`.eml` 或 TIFF 魔数相机 RAW `.cr2`/`.nef`/`.dng`/`.arw`），
+    // 优先交给系统处理器或插件，避免 `NativeBackend` 抢走。
+    if let Some(ext) = path.extension().and_then(|e| e.to_str())
+        && format::kind_for_ext(ext).is_none()
+        && plugins::host().find_for_path(path).is_some()
+    {
+        if shellpreview::has_handler(path) {
+            return Some(&SHELL);
+        }
+        return Some(&PLUGIN);
+    }
     // 「保真」偏好：用户按格式显式要求走系统处理器时，让 Shell 抢在 Native 前。
     // 只有系统确实注册了处理器才让路，否则回落到正常优先级（内置兜底，不留空白窗）。
     let want_shell = (prefers_shell(kind)

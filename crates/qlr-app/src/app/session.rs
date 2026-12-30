@@ -291,6 +291,8 @@ pub(crate) struct State {
     /// 图片滚轮缩放的补间（2026-12-19 恢复）：`Some` = 正在补间，每个 `TIMER_ZOOM_ANIM`
     /// 走一步 `input::zoom_anim_tick`。`None` = 没在补间。
     pub(crate) zoom_anim: Option<ZoomAnim>,
+    /// 本窗口当前的缩放补间定时器 ID（0 = 未运行）；按窗口隔离，多窗并发缩放互不覆盖。
+    pub(crate) zoom_anim_timer: u32,
     /// 平移偏移（位图像素，左上为原点的裁剪起点）。
     pub(crate) pan: (i32, i32),
     /// 当前内容的**自然尺寸**（图片像素 / PDF 首页像素），只用于日志与"原始尺寸"提示。
@@ -421,6 +423,10 @@ pub(crate) struct State {
 
     /// `TIMER_SHELL_INPUT` 的轮询次数（1.7.7）：等"内容真的画出来"再收尾，不按固定毫秒猜。
     pub(crate) shell_poll: u32,
+    /// `TIMER_SHELL_SWAP` 独立轮询计数（避免与 `TIMER_SHELL_INPUT` 互相加倍缩短超时）。
+    pub(crate) shell_swap_poll: u32,
+    /// 当前系统预览处理器代数（锁外调 COM 返回时校验，防重入复活旧句柄或锁内 drop 新句柄）。
+    pub(crate) shell_token: u64,
 
     /// 音频预览的播放器（1.7.9）：`Some` 就代表"当前这个预览是有声的"。
     ///
@@ -498,6 +504,7 @@ impl State {
             scroll_anchor: None,
             zoom_preview: false,
             zoom_anim: None,
+            zoom_anim_timer: 0,
             pan: (0, 0),
             styled_logged: false,
             hover_button: None,
@@ -531,6 +538,8 @@ impl State {
             shell_cover: None,
             shell_owns_input: false,
             shell_poll: 0,
+            shell_swap_poll: 0,
+            shell_token: 0,
             audio: None,
             audio_ticking: false,
             volume: 1.0,
@@ -569,6 +578,7 @@ impl State {
         self.toast = None;
         self.shell_input_pending = false;
         self.hold_frame = false;
+        self.zoom_anim = None;
         self.mpv = None;
         self.page_edit = None;
         self.text_geom = None;
@@ -1009,10 +1019,12 @@ pub(crate) fn set_content(content: Option<Arc<Canvas>>) {
         s.styled_logged = false;
         s.toc = toc;
         s.toc_active = None;
-        // 1.9.1：视图内拖过的列宽/行高只属于上一个文件，换文件一律回原样。
-        s.sheet_col_w.clear();
-        s.sheet_row_h.clear();
-        s.sheet_resize = None;
+        // 1.9.1：视图内拖过的列宽/行高只属于上一个文件；改窗口尺寸保留视图时不清空。
+        if !keep_view {
+            s.sheet_col_w.clear();
+            s.sheet_row_h.clear();
+            s.sheet_resize = None;
+        }
         // 折行缓存是按"行号"存的，换内容必须整本作废（否则会拿旧文件的折行结果画新文件）。
         // 保留视图位置时同样要作废：折行结果依赖宽度，宽度变了缓存就全错。
         s.wrap_cache.clear();

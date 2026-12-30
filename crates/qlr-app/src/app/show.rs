@@ -364,34 +364,65 @@ pub(crate) fn window_size_for(
         (base.right - base.left).max(1),
         (base.bottom - base.top).max(1),
     );
-    // 尺寸记忆（1.0.14）：用户自己改过这个格式的窗口大小就照它开。
-    if let Some((w, h)) = remembered {
-        let (ww, wh) = (work.right - work.left, work.bottom - work.top);
-        width = w.clamp(min_window_w(), ww);
-        height = h.clamp(min_window_h(), wh);
+    // 记住的尺寸与当前文件方向冲突时（例如上次看过竖版 PDF / 长图，这次打开横版），
+    // 不再用旧尺寸覆盖开窗比例，否则横版文件会被强行塞进竖长条窗口（或被窄宽压得极小）。
+    let chrome_h = if config.auto_hide_chrome {
+        0
+    } else {
+        window::chrome_height()
+    };
+    let bar = media_bar(kind);
+    let used_remembered =
+        remembered.filter(|&mem| remembered_matches_orientation(natural, mem, chrome_h + bar));
+    // 尺寸记忆（1.0.14）：用户自己改过这个格式的窗口大小（且方向一致）就照它开。
+    // 工作区比最小窗口还小时（高 DPI 窄屏 / 分屏 / 异常 rcWork）先收敛下界，避免 clamp panic。
+    if let Some((w, h)) = used_remembered {
+        let ww = (work.right - work.left).max(1);
+        let wh = (work.bottom - work.top).max(1);
+        let min_w = min_window_w().min(ww);
+        let min_h = min_window_h().min(wh);
+        width = w.clamp(min_w, ww);
+        height = h.clamp(min_h, wh);
     }
-    // 图片/视频（1.8.1）：窗口比例 = 素材比例，记忆下来的尺寸也要夹回来——
-    // 否则上次拖成方形，下次开图又变成"内容在方窗口里留白/变形"。
-    if matches!(kind, format::Kind::Image | format::Kind::Video) {
+    // 有原始尺寸/页面比例的格式（图片 / 视频 / SVG / PDF / 文档 / 演示文稿）：
+    // 开窗比例始终跟随文件内容比例，记忆下来的尺寸也夹回该比例——
+    // 否则上次把同类型窗口拖成竖长条或方形，下次打开横版文件就会变形、留白或成竖条。
+    if kind.has_natural_size() {
         if let Some((w, h)) = natural {
             if w > 0 && h > 0 {
                 let aspect = w as f64 / h as f64;
-                let chrome_h = if config.auto_hide_chrome {
-                    0
-                } else {
-                    window::chrome_height()
-                };
-                (width, height) = media_window_size(work, aspect, width, media_bar(kind), chrome_h);
+                (width, height) = media_window_size(work, aspect, width, bar, chrome_h);
             }
         }
     }
     // #8 极端高图：`media_window_size` 为把内容塞进工作区会把宽度压到 `min_window_w()` 以下，
-    // 这里在"没有用户尺寸记忆"时抬回最小可读宽（≤工作区），保证顶栏关闭按钮可见；
+    // 这里在"没有应用用户尺寸记忆"时抬回最小可读宽（≤工作区），保证顶栏关闭按钮可见；
     // 绘制端 `fill=true` 兜底不会露白。有记忆时尊重用户缩放结果，不强行抬宽。
-    if kind == format::Kind::Image && remembered.is_none() && width < min_window_w() {
+    if kind == format::Kind::Image && used_remembered.is_none() && width < min_window_w() {
         width = min_window_w().min((work.right - work.left).max(1));
     }
     (width, height)
+}
+
+/// 记忆的窗口尺寸与当前素材方向是否兼容（横/竖不冲突，正方形两头都兼容）。
+fn remembered_matches_orientation(
+    natural: Option<(u32, u32)>,
+    remembered: (i32, i32),
+    extra_h: i32,
+) -> bool {
+    let Some((nw, nh)) = natural else {
+        return true;
+    };
+    if nw == 0 || nh == 0 {
+        return true;
+    }
+    let (rw, rh) = remembered;
+    let rh_content = (rh - extra_h).max(1);
+    let nat_wide = nw > nh;
+    let nat_tall = nh > nw;
+    let mem_wide = rw > rh_content;
+    let mem_tall = rh_content > rw;
+    !((nat_wide && mem_tall) || (nat_tall && mem_wide))
 }
 
 /// 视频画面下面还有一条细进度条（`window::video_bar_h()`），图片没有。
@@ -529,7 +560,7 @@ pub(crate) fn show_preview(path: Option<PathBuf>) {
     // 必须放在分支外面——否则"视频 → 图片"压根不会释放视频进度条，它就一直贴在图片上
     // （用户报的"从视频切换到图片，视频的进度条会留在图片上"）。
     if kind != format::Kind::Video {
-        super::video_strip::hide();
+        super::video_strip::hide(preview_hwnd.raw());
     } else {
         // 还是视频（换到另一个视频）：窗口几何与标题都会变，旧浮层必须先撤下来，
         // 否则加载新文件的这几百毫秒里，旧顶栏 + 旧进度条会停在新窗口上
@@ -541,7 +572,7 @@ pub(crate) fn show_preview(path: Option<PathBuf>) {
         // 先把表面刷成底色 —— 和"视频 → 图片"那条路（`image_layer` 分支里的
         // `blank_surface`）同一个修法，闪也只会闪一下白。
         window::blank_surface(preview_hwnd.raw());
-        super::video_strip::suspend();
+        super::video_strip::suspend(preview_hwnd.raw());
     }
     // §7 后端契约：谁能接这个文件由 `backend::resolve` 一处给出（原生 > 压缩包 >
     // 系统处理器 > 插件）；自然尺寸、表面、渲染分发都问它。
@@ -726,11 +757,16 @@ pub(crate) fn show_preview(path: Option<PathBuf>) {
     {
         // 复用层时上一个文件的标题纹理已被丢掉：作废宽度缓存，逼下一帧按新标题重建。
         super::chrome::forget_gpu_chrome(preview_hwnd.raw());
+        // 清掉上一份文件的内容与交互状态，避免图片解码期间滚轮/Ctrl+C/点击落到旧文件上。
+        set_content(None);
         clear_archive_view();
         drop_stale_shell_preview();
         stop_audio();
         stop_video();
         with_state(|s| {
+            s.toc.clear();
+            s.sheet_col_w.clear();
+            s.sheet_row_h.clear();
             s.last_path = Some(p.to_path_buf());
             s.last_show_at = Some(Instant::now());
             s.visible = true;
@@ -738,6 +774,9 @@ pub(crate) fn show_preview(path: Option<PathBuf>) {
             s.hold_frame = false;
         });
         window::show_at(preview_hwnd.raw(), rect, config.topmost);
+        if let Some(pos) = current_window_pos() {
+            with_state(|s| s.last_pos = Some(pos));
+        }
         hotkey::set_active(true);
         hotkey::register_copy(preview_hwnd.raw());
         notify_tray_failure_once(preview_hwnd.raw());
@@ -854,7 +893,7 @@ pub(crate) fn show_preview(path: Option<PathBuf>) {
     // 先查这个再看预渲染槽：上一帧是"刚刚真的显示过"的，比预热结果更新。
     let wanted = target
         .as_deref()
-        .map(|p| frame_key(p, 0, render_w, render_h, zoom > 1.0));
+        .map(|p| frame_key(p, first_page, render_w, render_h, zoom > 1.0));
     let last = wanted
         .as_ref()
         .and_then(take_last_frame)
@@ -956,7 +995,7 @@ pub(crate) fn show_preview(path: Option<PathBuf>) {
     // 文本字号缩放只在“真正换文件”时复位到 100%；同一文件的重渲染（拖边改尺寸等）保留当前缩放。
     let prev_path = with_state(|s| s.last_path.clone()).flatten();
     if prev_path.as_deref() != target.as_deref() {
-        window::set_text_zoom_permille(1000);
+        window::set_text_zoom_permille_for(preview_hwnd.raw(), 1000);
     }
     with_state(|s| s.last_path = target.clone());
     // 留一条可断言的日志：验证脚本靠"这一行出现在 `SHELL 预览已接管` 之前"证明上面那个顺序。
@@ -1057,6 +1096,9 @@ pub(crate) fn show_preview(path: Option<PathBuf>) {
         s.request_started.elapsed().as_millis()
     })
     .unwrap_or_default();
+    // 音视频在上面启动时 `s.visible` 还是 false，必须等 visible=true 后再同步一次，
+    // 否则从隐藏态直接打开音视频时全局播放快捷键会一直保持关闭。
+    sync_media_keys();
     log_info!(
         SCOPE,
         "SHOW target={} kind={} renderable={} plugin={} size={width}x{height} elapsed={shown_at}ms",
@@ -1207,9 +1249,9 @@ pub(crate) fn hide_preview() {
     if let Some(hwnd) = preview_raw() {
         qlr_platform::image_layer::hide(hwnd);
         super::chrome::forget_gpu_chrome(hwnd);
+        // 视频浮层同理：目标绑在预览窗句柄上，窗口要没了就先放掉。
+        super::video_strip::hide(hwnd);
     }
-    // 视频浮层同理：目标绑在预览窗句柄上，窗口要没了就先放掉。
-    super::video_strip::hide();
     // 压缩包视图只在"当前这次预览"里有效（1.7.3）：收起就放掉，几千条目的树不该常驻。
     clear_archive_view();
     // 音频（1.7.9）：收起必须停声。`AudioPlayer` 的 drop 会 `MCI_CLOSE`，
@@ -1243,12 +1285,21 @@ pub(crate) fn hide_preview() {
     };
     // 锁已经放掉了，这时候才真正隐藏窗口（见上面那段注释）。
     window::hide(preview.raw());
+    // 多窗口（对比模式）：只在**没有其他可见预览窗**时才关闭全局热键开关、释放共享离屏缓冲与缓存，
+    // 否则关掉一个窗会把仍开着的置顶窗热键/滚轮/字体缓存一起掀掉。
+    let this_key = preview.raw().0 as isize;
+    let any_other_visible = super::session::preview_keys()
+        .into_iter()
+        .filter(|&k| k != this_key)
+        .any(|k| with_session(k, || with_state(|s| s.visible).unwrap_or(false)));
     // 数字输入模式的开关是**全局**的，所以放在锁外关（与 capture 一起收拾临时状态）。
     // 记一行日志：smoke 脚本可以按稳定字符串断言"收起之后确实释放了"。
-    if hotkey::capture_digits() {
+    if !any_other_visible && hotkey::capture_digits() {
         hotkey::set_capture_digits(false);
         log_info!(SCOPE, "收起预览：数字输入模式已释放（capture=false）");
     }
+    // 窗口收起时立即停止本窗口的缩放补间定时器，避免隐藏后仍继续改窗口尺寸并触发重渲染。
+    stop_zoom_anim_timer();
     // capture 也要放掉：它挂在窗口上，隐藏窗口持有 capture 会吞掉后续鼠标消息。
     window::release_capture();
     window::stop_timers(
@@ -1260,32 +1311,34 @@ pub(crate) fn hide_preview() {
     persist_position();
     retire_shell_preview(old_shell);
     retire_shell_preview(old_cover);
-    let _ = preview;
-    hotkey::set_wheel_pass_through(false);
-    hotkey::set_active(false);
+    if !any_other_visible {
+        hotkey::set_wheel_pass_through(false);
+        hotkey::set_active(false);
+    }
+    sync_media_keys();
     // 1.9.4：收起就别再扣着用户的 Ctrl+C。
-    if let Some(p) = with_state(|s| s.preview) {
-        hotkey::unregister_copy(p.raw());
+    hotkey::unregister_copy(preview.raw());
+    window::set_activatable(preview.raw(), false);
+    if !any_other_visible {
+        // §6-7：收起后不再需要整窗离屏缓冲，主动释放，避免藏起来仍占一块位图。
+        window::drop_paint_buffer();
+        window::drop_dbuf_buffer();
+        // 1.15.17 收起就放：Office 三类的整窗离屏缓冲、四份字体缓存、PDF 的两级缓存
+        // （页缓存 / 源图缓存 / 文档槽）与表格自适应结果，都不是「重开同文件秒开」的一部分
+        // （那部分是 LAST_FRAMES，按 TTL 单独过期）。不放进 reset_for_hide：那些是
+        // 平台层的 GDI 对象/静态缓存，不属于 State。
+        window::drop_docx_buffer();
+        window::drop_pptx_buffer();
+        window::drop_sheet_buffer();
+        window::clear_font_caches();
+        pagecache::clear();
+        qlr_render::source_cache::clear();
+        qlr_render::pdf::drop_document_slot();
+        clear_sheet_fit_cache();
+        drop_content();
+    } else {
+        drop_content();
     }
-    if let Some(preview) = with_state(|s| s.preview) {
-        window::set_activatable(preview.raw(), false);
-    }
-    // §6-7：收起后不再需要整窗离屏缓冲，主动释放，避免藏起来仍占一块位图。
-    window::drop_paint_buffer();
-    window::drop_dbuf_buffer();
-    // 1.15.17 收起就放：Office 三类的整窗离屏缓冲、四份字体缓存、PDF 的两级缓存
-    // （页缓存 / 源图缓存 / 文档槽）与表格自适应结果，都不是「重开同文件秒开」的一部分
-    // （那部分是 LAST_FRAMES，按 TTL 单独过期）。不放进 reset_for_hide：那些是
-    // 平台层的 GDI 对象/静态缓存，不属于 State。
-    window::drop_docx_buffer();
-    window::drop_pptx_buffer();
-    window::drop_sheet_buffer();
-    window::clear_font_caches();
-    pagecache::clear();
-    qlr_render::source_cache::clear();
-    qlr_render::pdf::drop_document_slot();
-    clear_sheet_fit_cache();
-    drop_content();
     // GDI/USER 计数：现场报障「每预览一个文件 GDI +1 且收起不释放」，这两行是二分的地基。
     // 正常应该每次回到同一个值；连续 10 次稳定 +1 就是泄漏。
     let (gdi, user) = window::gui_resources();
@@ -1396,6 +1449,7 @@ pub(crate) fn close_window(hwnd: isize) {
     }
     with_session(hwnd, hide_preview);
     drop_session(hwnd);
+    window::clear_text_zoom(preview);
     window::destroy_window(preview);
     sync_hotkey_previews();
     log_info!(SCOPE, "关闭被锁窗{:?}（已销毁）", preview);

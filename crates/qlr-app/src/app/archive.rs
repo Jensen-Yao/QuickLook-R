@@ -64,16 +64,23 @@ pub(crate) struct ArchiveView {
     pub(crate) packed: u64,
 }
 
-pub(crate) static ARCHIVE: OnceLock<Mutex<Option<ArchiveView>>> = OnceLock::new();
+pub(crate) static ARCHIVE: OnceLock<Mutex<std::collections::HashMap<isize, ArchiveView>>> =
+    OnceLock::new();
 
-pub(crate) fn archive_slot() -> &'static Mutex<Option<ArchiveView>> {
-    ARCHIVE.get_or_init(|| Mutex::new(None))
+pub(crate) fn archive_slot() -> &'static Mutex<std::collections::HashMap<isize, ArchiveView>> {
+    ARCHIVE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
-/// 递归统计（1.15.16）：一次文件夹预览对应一个后台扫描任务。
+fn current_archive_key() -> isize {
+    with_state(|s| s.preview.raw().0 as isize).unwrap_or(0)
+}
+
+/// 递归统计（1.15.16）：一次文件夹预览对应一个后台扫描任务（按窗口句柄隔离）。
 pub(crate) struct ScanState {
     /// 扫的是哪个根目录。**校验用**：换了目录之后旧任务迟到的数字不许盖上来。
     pub(crate) root: std::path::PathBuf,
+    /// 单调递增的代数：取消旧扫描后重扫**同一个目录**时，旧线程迟到的收尾也不能盖掉新任务。
+    pub(crate) scan_gen: u64,
     /// 最近一次的累计值（worker 每 120 ms 写一次，UI 只读）。
     pub(crate) totals: Mutex<qlr_platform::folder::Totals>,
     /// 取消标记：换目录 / 关预览时置位，worker 立刻收工（不 join，让它自己退）。
@@ -82,7 +89,9 @@ pub(crate) struct ScanState {
     pub(crate) done: bool,
 }
 
-pub(crate) static SCAN: OnceLock<Mutex<Option<ScanState>>> = OnceLock::new();
+pub(crate) static SCAN: OnceLock<Mutex<std::collections::HashMap<isize, ScanState>>> =
+    OnceLock::new();
+static SCAN_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// 扫完的结果按根目录缓存：同一个文件夹再次预览直接出数字，不重扫。
 ///
@@ -92,27 +101,29 @@ const SCAN_CACHE_CAP: usize = 16;
 static SCAN_CACHE: OnceLock<Mutex<Vec<(std::path::PathBuf, qlr_platform::folder::Totals)>>> =
     OnceLock::new();
 
-fn scan_slot() -> &'static Mutex<Option<ScanState>> {
-    SCAN.get_or_init(|| Mutex::new(None))
+fn scan_slot() -> &'static Mutex<std::collections::HashMap<isize, ScanState>> {
+    SCAN.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
 fn scan_cache() -> &'static Mutex<Vec<(std::path::PathBuf, qlr_platform::folder::Totals)>> {
     SCAN_CACHE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-/// 写一次进度；`root` 对不上（换目录了）或已经收工就丢弃，返回 `false`。
+/// 写一次进度；`key`/`scan_gen`/`root` 对不上（换窗/重扫/换目录了）或已经收工就丢弃，返回 `false`。
 fn store_scan_totals(
+    key: isize,
+    scan_gen: u64,
     root: &Path,
     totals: qlr_platform::folder::Totals,
     final_totals: bool,
 ) -> bool {
-    let Ok(mut slot) = scan_slot().lock() else {
+    let Ok(mut map) = scan_slot().lock() else {
         return false;
     };
-    let Some(state) = slot.as_mut() else {
+    let Some(state) = map.get_mut(&key) else {
         return false;
     };
-    if state.root != root || (state.done && !final_totals) {
+    if state.scan_gen != scan_gen || state.root != root || (state.done && !final_totals) {
         return false;
     }
     if let Ok(mut t) = state.totals.lock() {
@@ -137,12 +148,13 @@ fn remember_scan(root: &Path, totals: qlr_platform::folder::Totals) {
     cache.truncate(SCAN_CACHE_CAP);
 }
 
-/// 取消当前扫描（换文件 / 关预览时调）。不 join：worker 自己看到标记就退。
+/// 取消当前窗口的扫描（换文件 / 关预览时调）。不 join：worker 自己看到标记就退。
 pub(crate) fn cancel_scan() {
-    let Ok(mut slot) = scan_slot().lock() else {
+    let key = current_archive_key();
+    let Ok(mut map) = scan_slot().lock() else {
         return;
     };
-    if let Some(state) = slot.take() {
+    if let Some(state) = map.remove(&key) {
         state
             .cancel
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -159,6 +171,8 @@ pub(crate) fn cancel_scan() {
 /// **不在 UI 线程做任何 IO**：用户翻一个 40 万文件的目录时预览窗照样能滚。
 pub(crate) fn start_scan(hwnd: HWND, root: &Path) {
     cancel_scan();
+    let key = hwnd.0 as isize;
+    let scan_gen = SCAN_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let root_buf = root.to_path_buf();
     // 缓存命中：直接标成"已完成"，仍然投一次消息让底栏立刻刷新。
     let cached = scan_cache()
@@ -166,13 +180,17 @@ pub(crate) fn start_scan(hwnd: HWND, root: &Path) {
         .ok()
         .and_then(|cache| cache.iter().find(|(p, _)| p == root).map(|(_, t)| *t));
     if let Some(totals) = cached {
-        if let Ok(mut slot) = scan_slot().lock() {
-            *slot = Some(ScanState {
-                root: root_buf,
-                totals: Mutex::new(totals),
-                cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                done: true,
-            });
+        if let Ok(mut map) = scan_slot().lock() {
+            map.insert(
+                key,
+                ScanState {
+                    root: root_buf,
+                    scan_gen,
+                    totals: Mutex::new(totals),
+                    cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    done: true,
+                },
+            );
         }
         log_debug!(
             SCOPE,
@@ -186,27 +204,31 @@ pub(crate) fn start_scan(hwnd: HWND, root: &Path) {
     }
 
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    if let Ok(mut slot) = scan_slot().lock() {
-        *slot = Some(ScanState {
-            root: root_buf.clone(),
-            totals: Mutex::new(qlr_platform::folder::Totals::default()),
-            cancel: std::sync::Arc::clone(&cancel),
-            done: false,
-        });
+    if let Ok(mut map) = scan_slot().lock() {
+        map.insert(
+            key,
+            ScanState {
+                root: root_buf.clone(),
+                scan_gen,
+                totals: Mutex::new(qlr_platform::folder::Totals::default()),
+                cancel: std::sync::Arc::clone(&cancel),
+                done: false,
+            },
+        );
     }
     // HWND 不是 Send：只把裸值搬进线程，在线程里重建（同 `update.rs` 的做法）。
-    let hwnd_raw = hwnd.0 as isize;
+    let hwnd_raw = key;
     std::thread::spawn(move || {
         let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
         let started = std::time::Instant::now();
         let root = root_buf;
         let totals = qlr_platform::folder::scan_total(&root, &cancel, |progress| {
-            if store_scan_totals(&root, *progress, false) {
+            if store_scan_totals(hwnd_raw, scan_gen, &root, *progress, false) {
                 window::post(hwnd, ipc::WM_QLR_FOLDER_SCAN);
             }
         });
         let ms = started.elapsed().as_secs_f64() * 1000.0;
-        if store_scan_totals(&root, totals, true) {
+        if store_scan_totals(hwnd_raw, scan_gen, &root, totals, true) {
             window::post(hwnd, ipc::WM_QLR_FOLDER_SCAN);
         }
         if totals.cancelled {
@@ -236,8 +258,9 @@ pub(crate) fn folder_footer(
     if kind != ListKind::Folder {
         return None;
     }
-    let scan = scan_slot().lock().ok().and_then(|slot| {
-        slot.as_ref()
+    let key = current_archive_key();
+    let scan = scan_slot().lock().ok().and_then(|map| {
+        map.get(&key)
             .map(|s| (s.totals.lock().map(|t| *t).unwrap_or_default(), s.done))
     });
     let mut text = match scan {
@@ -351,6 +374,7 @@ pub(crate) fn open_archive_view(path: &Path) -> bool {
         human_size(parsed.uncompressed),
         nodes.len()
     );
+    let key = current_archive_key();
     if let Ok(mut slot) = archive_slot().lock() {
         let mut dirs = 0usize;
         let mut files = 0usize;
@@ -361,20 +385,23 @@ pub(crate) fn open_archive_view(path: &Path) -> bool {
                 files += 1;
             }
         }
-        *slot = Some(ArchiveView {
-            path: path.to_path_buf(),
-            kind: ListKind::Zip,
-            nodes,
-            roots,
-            scroll: 0,
-            selected: None,
-            truncated: false,
-            dirs,
-            files,
-            unpacked: parsed.uncompressed,
-            // 包体大小取磁盘上的真实字节数（比中央目录累加更直观，也含压缩包自身的元数据开销）。
-            packed: std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
-        });
+        slot.insert(
+            key,
+            ArchiveView {
+                path: path.to_path_buf(),
+                kind: ListKind::Zip,
+                nodes,
+                roots,
+                scroll: 0,
+                selected: None,
+                truncated: false,
+                dirs,
+                files,
+                unpacked: parsed.uncompressed,
+                // 包体大小取磁盘上的真实字节数（比中央目录累加更直观，也含压缩包自身的元数据开销）。
+                packed: std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+            },
+        );
     }
     true
 }
@@ -399,6 +426,7 @@ fn open_folder_view(path: &Path) -> bool {
             ""
         }
     );
+    let key = current_archive_key();
     if let Ok(mut slot) = archive_slot().lock() {
         let mut dirs = 0usize;
         let mut files = 0usize;
@@ -409,19 +437,22 @@ fn open_folder_view(path: &Path) -> bool {
                 files += 1;
             }
         }
-        *slot = Some(ArchiveView {
-            path: path.to_path_buf(),
-            kind: ListKind::Folder,
-            nodes,
-            roots,
-            scroll: 0,
-            selected: None,
-            truncated: listing.truncated,
-            dirs,
-            files,
-            unpacked: listing.bytes,
-            packed: 0,
-        });
+        slot.insert(
+            key,
+            ArchiveView {
+                path: path.to_path_buf(),
+                kind: ListKind::Folder,
+                nodes,
+                roots,
+                scroll: 0,
+                selected: None,
+                truncated: listing.truncated,
+                dirs,
+                files,
+                unpacked: listing.bytes,
+                packed: 0,
+            },
+        );
     }
     true
 }
@@ -666,8 +697,9 @@ pub(crate) fn flatten_archive(nodes: &[ArchiveNode], roots: &[usize]) -> Vec<(us
 pub(crate) fn clear_archive_view() {
     // 扫描任务跟着视图走：视图没了（换文件 / 关预览），后台还没数完的目录也没意义了。
     cancel_scan();
+    let key = current_archive_key();
     if let Ok(mut slot) = archive_slot().lock() {
-        *slot = None;
+        slot.remove(&key);
     }
 }
 
@@ -689,10 +721,11 @@ pub(crate) struct ArchiveRow {
 
 /// 当前可见行（按展开状态把树展平）。
 pub(crate) fn archive_rows() -> Vec<ArchiveRow> {
+    let key = current_archive_key();
     let Ok(slot) = archive_slot().lock() else {
         return Vec::new();
     };
-    let Some(view) = slot.as_ref() else {
+    let Some(view) = slot.get(&key) else {
         return Vec::new();
     };
     flatten_archive(&view.nodes, &view.roots)
@@ -764,10 +797,11 @@ pub(crate) fn archive_click(hwnd: HWND, lparam: LPARAM) -> bool {
     if !point_in(x, y, layout.content) {
         return false;
     }
+    let key = hwnd.0 as isize;
     let Ok(mut slot) = archive_slot().lock() else {
         return false;
     };
-    let Some(view) = slot.as_mut() else {
+    let Some(view) = slot.get_mut(&key) else {
         return false;
     };
     let rows = rows_area(layout.content, view.kind);
@@ -829,10 +863,11 @@ pub(crate) fn archive_scroll_by(rows: isize) -> bool {
     let hwnd = preview.raw();
     let layout = frame(hwnd);
     let per_screen = archive_rows_per_screen(layout.content);
+    let key = hwnd.0 as isize;
     let Ok(mut slot) = archive_slot().lock() else {
         return false;
     };
-    let Some(view) = slot.as_mut() else {
+    let Some(view) = slot.get_mut(&key) else {
         return false;
     };
     let total = flatten_archive(&view.nodes, &view.roots).len();
@@ -854,17 +889,19 @@ pub(crate) fn archive_scroll_by(rows: isize) -> bool {
 /// 压缩包列表的滚动条信息（内容单位 = 行）。放得下返回 `None`。
 pub(crate) fn archive_scroll_info(area: RECT) -> Option<window::ScrollInfo> {
     let per_screen = archive_rows_per_screen(area) as f32;
+    let key = current_archive_key();
     let slot = archive_slot().lock().ok()?;
-    let view = slot.as_ref()?;
+    let view = slot.get(&key)?;
     let total = flatten_archive(&view.nodes, &view.roots).len() as f32;
     window::ScrollInfo::new(view.scroll as f32, per_screen, total)
 }
 
-/// 当前是否有内置压缩包视图（`repaint` 用它决定走列表通道还是文本通道）。
+/// 当前窗口是否有内置压缩包视图（`repaint` 用它决定走列表通道还是文本通道）。
 pub(crate) fn has_archive_view() -> bool {
+    let key = current_archive_key();
     archive_slot()
         .lock()
-        .map(|slot| slot.is_some())
+        .map(|slot| slot.contains_key(&key))
         .unwrap_or(false)
 }
 
@@ -880,8 +917,9 @@ pub(crate) fn has_archive_view() -> bool {
 ///
 /// 锁内只拷路径，`ShellExecuteW` 由调用方在锁外调（#128：持锁不许碰 COM/窗口）。
 pub(crate) fn open_external_target() -> Option<(std::path::PathBuf, bool)> {
+    let key = current_archive_key();
     let slot = archive_slot().lock().ok()?;
-    slot.as_ref().and_then(open_external_target_of)
+    slot.get(&key).and_then(open_external_target_of)
 }
 
 /// [`open_external_target`] 的纯函数版本（单测直接喂一个 `ArchiveView`，不碰全局槽）。
@@ -901,10 +939,11 @@ pub(crate) fn open_external_target_of(view: &ArchiveView) -> Option<(std::path::
 /// 一屏能放下几行。绘制与滚轮/命中测试共用同一份口径，否则"看到的行"和"点到的行"会错位。
 pub(crate) fn archive_rows_per_screen(content: RECT) -> usize {
     // 文件夹视图的底栏要从行区域里减掉，否则最后一行会被底栏压住。
+    let key = current_archive_key();
     let kind = archive_slot()
         .lock()
         .ok()
-        .and_then(|slot| slot.as_ref().map(|v| v.kind))
+        .and_then(|slot| slot.get(&key).map(|v| v.kind))
         .unwrap_or(ListKind::Zip);
     archive_rows_per_screen_for(content, kind)
 }
@@ -933,10 +972,11 @@ pub(crate) fn paint_archive(hwnd: HWND) {
         unpacked,
         packed,
     ) = {
+        let key = hwnd.0 as isize;
         let Ok(slot) = archive_slot().lock() else {
             return;
         };
-        let Some(view) = slot.as_ref() else {
+        let Some(view) = slot.get(&key) else {
             return;
         };
         let title = view
@@ -1118,9 +1158,10 @@ pub(crate) fn card_rect(
 /// 压缩包视图不参与（卡片只给真实文件系统里的文件用：压缩包条目没有自己的路径，
 /// 也拿不到 Shell 缩略图）。
 fn thumb_node_at(hwnd: HWND, lparam: LPARAM) -> Option<usize> {
+    let key = hwnd.0 as isize;
     let (scroll, kind) = {
         let slot = archive_slot().lock().ok()?;
-        let view = slot.as_ref()?;
+        let view = slot.get(&key)?;
         (view.scroll, view.kind)
     };
     if kind != ListKind::Folder {
@@ -1140,8 +1181,9 @@ fn thumb_node_at(hwnd: HWND, lparam: LPARAM) -> Option<usize> {
 
 /// 悬停目标：节点 → （绝对路径, 是否目录）。
 fn thumb_target(node: usize) -> Option<(std::path::PathBuf, bool)> {
+    let key = current_archive_key();
     let slot = archive_slot().lock().ok()?;
-    let view = slot.as_ref()?;
+    let view = slot.get(&key)?;
     let n = view.nodes.get(node)?;
     Some((node_path(view, node)?, n.is_dir))
 }

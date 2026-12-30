@@ -730,11 +730,18 @@ pub(crate) fn on_settings_saved() {
     }
     hotkey::set_bindings(config.hotkeys.packed());
     with_state(|s| s.config = config.clone());
-    // 顶栏「窗口置顶」开关立即生效（1.15.13）：此后只认 config.topmost 这个唯一真源。
-    // 视频始终置顶（libmpv 自绘子窗口的既有行为），不受这个开关影响。
-    if let Some(h) = with_state(|s| s.host) {
-        let video = with_state(|s| s.video.is_some() || s.mpv.is_some()).unwrap_or(false);
-        window::set_topmost(h.raw(), config.topmost || video);
+    // 顶栏「窗口置顶」开关立即生效（1.15.13）：作用于全部可见预览窗（含被锁窗），
+    // 不能改隐藏的 `s.host`（旧 bug）。视频始终置顶，不受开关影响。
+    let video = with_state(|s| s.video.is_some() || s.mpv.is_some()).unwrap_or(false);
+    for key in super::session::preview_keys() {
+        let hwnd = HWND(key as *mut core::ffi::c_void);
+        let is_video = with_session(key, || {
+            with_state(|s| s.video.is_some() || s.mpv.is_some()).unwrap_or(false)
+        });
+        window::set_topmost(
+            hwnd,
+            config.topmost || is_video || (video && driver() == Some(key)),
+        );
     }
     // 后端偏好热更新：设置里刚改的「内置/保真」下一次预览就生效。
     backend::apply_config(&config);
@@ -879,6 +886,20 @@ unsafe extern "system" fn wndproc_body(
                 // 在 UI 线程上走正常退出流程，更新器随后覆盖并重启。
                 log_info!(SCOPE, "收到「应用更新」请求：退出以替换程序");
                 quit();
+                LRESULT(0)
+            }
+            ipc::WM_QLR_UPDATE_CHECKED => {
+                let now = qlr_core::update::now_unix();
+                let updated = with_state(|s| {
+                    s.config.last_update_check = Some(now);
+                    s.config.clone()
+                });
+                if let Some(cfg) = updated {
+                    let path = paths::config_path();
+                    if let Err(e) = cfg.save(&path) {
+                        log_warn!(SCOPE, "记录更新检查时间失败：{e}");
+                    }
+                }
                 LRESULT(0)
             }
             ipc::WM_QLR_FOLDER_SCAN => {
@@ -1201,11 +1222,26 @@ unsafe extern "system" fn wndproc_body(
                 if with_state(|s| s.shell_input_pending).unwrap_or(false) {
                     let owns = with_state(|s| s.shell_owns_input).unwrap_or(false);
                     if owns {
-                        with_state(|s| {
-                            if let Some(handle) = s.shell_preview.as_mut() {
-                                handle.take_over_input();
+                        // 锁外调用 EnableWindow：若触发同步激活/焦点消息回入 wndproc 不会死锁。
+                        if let Some((token, mut handle)) =
+                            with_state(|s| s.shell_preview.take().map(|h| (s.shell_token, h)))
+                                .flatten()
+                        {
+                            handle.take_over_input();
+                            let stale = with_state(|s| {
+                                if s.visible && s.shell_token == token && s.shell_preview.is_none()
+                                {
+                                    s.shell_preview = Some(handle);
+                                    None
+                                } else {
+                                    Some(handle)
+                                }
+                            })
+                            .flatten();
+                            if let Some(old) = stale {
+                                retire_shell_preview(Some(old));
                             }
-                        });
+                        }
                     }
                     with_state(|s| s.shell_input_pending = false);
                 }
@@ -1241,8 +1277,8 @@ unsafe extern "system" fn wndproc_body(
                 })
                 .unwrap_or((0, false));
                 let waited = with_state(|s| {
-                    s.shell_poll = s.shell_poll.saturating_add(1);
-                    s.shell_poll
+                    s.shell_swap_poll = s.shell_swap_poll.saturating_add(1);
+                    s.shell_swap_poll
                 })
                 .unwrap_or(0);
                 if has_preview && ratio < 50 && waited < 15 {
@@ -1400,8 +1436,15 @@ unsafe extern "system" fn wndproc_body(
                     // Electron 应用）抢前台时偶尔会把我们的 `WS_EX_TOPMOST` 一起清掉；
                     // 而"失活"是每次切走都会来的确定时机，比一次性定时器可靠得多。
                     // 关了置顶（且不是视频）的人不受影响：判据还是 config.topmost。
-                    if with_state(|s| s.config.topmost || s.video.is_some() || s.mpv.is_some())
-                        .unwrap_or(false)
+                    // 若用户刚切换到本进程自己的窗口（如设置窗），不要把预览窗重新置顶压住设置窗。
+                    let next_hwnd = HWND(lparam.0 as *mut core::ffi::c_void);
+                    let to_ours = (!next_hwnd.is_invalid()
+                        && next_hwnd != hwnd
+                        && window::window_pid(next_hwnd) == std::process::id())
+                        || hotkey::foreground_is_ours();
+                    if !to_ours
+                        && with_state(|s| s.config.topmost || s.video.is_some() || s.mpv.is_some())
+                            .unwrap_or(false)
                     {
                         retopmost_after_open(hwnd, "失活");
                     }

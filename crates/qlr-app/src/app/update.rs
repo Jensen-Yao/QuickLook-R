@@ -30,6 +30,22 @@ pub(crate) fn available() -> Option<upd::UpdateManifest> {
     AVAILABLE.lock().ok().and_then(|g| g.clone())
 }
 
+/// 流式计算文件 SHA-256（64 KB 分块），避免把大更新包整份读入内存。
+fn file_sha256_hex(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut h = upd::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finish_hex())
+}
+
 /// 启动时调用：开启且到期才在后台静默查一次。
 pub(crate) fn startup_check(host: HWND, config: Config) {
     if !config.update_check {
@@ -54,9 +70,16 @@ pub(crate) fn manual_check(host: HWND, config: Config) {
     spawn_check(host, config, true);
 }
 
+/// 避免并发点击「检查更新」同时写/删同一个更新包。
+static DOWNLOADING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// 托盘「检查更新」的完整语义：若已发现带直链的可用版本，就在后台下载；
 /// 否则现场重新检查一次（检查里会按需下载或打开下载页）。
 pub(crate) fn check_or_open(host: HWND, config: Config) {
+    if DOWNLOADING.load(std::sync::atomic::Ordering::Acquire) {
+        tray::notify(host, TRAY_ID, "正在下载更新", "更新包正在下载中，请稍候…");
+        return;
+    }
     if let Some(m) = available()
         && let Some(durl) = m.download_url.clone()
     {
@@ -70,14 +93,80 @@ pub(crate) fn check_or_open(host: HWND, config: Config) {
     manual_check(host, config);
 }
 
-/// 下载更新包 →（若有 SHA256）校验 → 提示路径。失败则回退打开下载页。
+/// 从下载 URL 中安全提取文件名（剥离 query/fragment，拒绝路径分隔符与 `..`）。
+fn safe_download_filename(durl: &str, version: &str) -> String {
+    let fallback = format!(
+        "qlrust-{}.zip",
+        version
+            .trim_start_matches('v')
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
+            .collect::<String>()
+    );
+    let no_frag = durl.split('#').next().unwrap_or(durl);
+    let no_query = no_frag.split('?').next().unwrap_or(no_frag);
+    let raw = no_query.rsplit(['/', '\\']).next().unwrap_or("");
+    if raw.is_empty()
+        || raw == "."
+        || raw == ".."
+        || raw.contains(':')
+        || raw.contains('\0')
+        || raw.len() > 128
+    {
+        fallback
+    } else {
+        raw.to_string()
+    }
+}
+
+/// 下载更新包 →（必须使用 https 且校验 SHA256）→ 自动应用。失败则回退打开下载页。
 fn download_and_verify(host: HWND, m: &upd::UpdateManifest, durl: &str) {
-    let name = durl
-        .rsplit('/')
-        .next()
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| format!("qlrust-{}.zip", m.version.trim_start_matches('v')));
+    if DOWNLOADING
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return;
+    }
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            DOWNLOADING.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+    let _guard = ResetGuard;
+
+    if !durl.trim().to_ascii_lowercase().starts_with("https://") {
+        log_warn!(SCOPE, "拒绝非 HTTPS 自动更新直链");
+        if !m.url.is_empty() {
+            let _ = qlr_platform::net::open_url(&m.url);
+        }
+        tray::notify(
+            host,
+            TRAY_ID,
+            "更新直链不安全",
+            "已为你打开下载页，请手动下载",
+        );
+        return;
+    }
+    let Some(want_sha) = m.sha256.as_deref() else {
+        log_warn!(SCOPE, "更新清单缺少 sha256，拒绝自动安装（fail-closed）");
+        if !m.url.is_empty() {
+            let _ = qlr_platform::net::open_url(&m.url);
+        }
+        tray::notify(
+            host,
+            TRAY_ID,
+            "更新缺少校验信息",
+            "已为你打开下载页，请手动下载",
+        );
+        return;
+    };
+    let name = safe_download_filename(durl, &m.version);
     let dir = qlr_core::paths::data_dir().join("updates");
     let _ = std::fs::create_dir_all(&dir);
     let dest = dir.join(&name);
@@ -124,11 +213,9 @@ fn download_and_verify(host: HWND, m: &upd::UpdateManifest, durl: &str) {
     tray::set_tooltip(host, TRAY_ID, &base_tip); // 恢复默认提示
     match result {
         Ok(bytes) => {
-            let verified = match (&m.sha256, std::fs::read(&dest)) {
-                (Some(want), Ok(data)) => upd::sha256_hex(&data).eq_ignore_ascii_case(want),
-                (None, _) => true,
-                (Some(_), Err(_)) => false,
-            };
+            let verified = file_sha256_hex(&dest)
+                .map(|got| got.eq_ignore_ascii_case(want_sha))
+                .unwrap_or(false);
             if verified {
                 log_info!(SCOPE, "更新已下载：{}（{} 字节）", dest.display(), bytes);
                 match apply_update(&dir, &dest, &m.version) {
@@ -147,7 +234,7 @@ fn download_and_verify(host: HWND, m: &upd::UpdateManifest, durl: &str) {
                     Err(e) => {
                         // 覆盖失败（如目录只读 / 解压异常）：退回旧行为，交用户手动解压覆盖。
                         log_warn!(SCOPE, "自动覆盖更新失败：{e}；回退为手动解压");
-                        let _ = qlr_platform::net::open_url(&dir.to_string_lossy());
+                        let _ = qlr_platform::net::open_local_path(&dir.to_string_lossy());
                         tray::notify(
                             host,
                             TRAY_ID,
@@ -200,7 +287,8 @@ fn spawn_check(host: HWND, config: Config, interactive: bool) {
         match qlr_platform::net::get_string(&url, FETCH_TIMEOUT_MS) {
             Ok(text) => match upd::UpdateManifest::parse(&text) {
                 Ok(m) => {
-                    mark_checked();
+                    // 交回 UI 线程更新 `last_update_check` 并落盘，避免后台读写 config.json 覆盖界面设置。
+                    window::post(host, ipc::WM_QLR_UPDATE_CHECKED);
                     let newer = upd::is_newer(version::VERSION, &m.version);
                     let skipped = config.skipped_version.as_deref() == Some(m.version.as_str());
                     if newer && !skipped {
@@ -263,16 +351,6 @@ fn spawn_check(host: HWND, config: Config, interactive: bool) {
             }
         }
     });
-}
-
-/// 记录本次检查时间（后台线程直接读写磁盘上的配置，避免碰会话状态）。
-fn mark_checked() {
-    let path = paths::config_path();
-    let (mut config, _err) = Config::load(&path);
-    config.last_update_check = Some(upd::now_unix());
-    if let Err(e) = config.save(&path) {
-        log_warn!(SCOPE, "记录更新检查时间失败：{e}");
-    }
 }
 
 /// 启动时清理上次更新残留：`updates\staging-*`、遗留 zip、`apply-update.ps1`。

@@ -233,13 +233,37 @@ fn sections_with(query: &str) -> Vec<Section> {
     secs
 }
 
-/// “插件”分类的行：每个已加载插件一行 + “打开插件目录” + 说明。
+/// 插件列表条目：已加载插件（带扩展名数量）+ 已禁用但重启后不再加载的 DLL，
+/// 避免禁用一次重启后在设置页里“消失”，用户无法再点回来。
+fn plugin_entries() -> Vec<(String, Option<usize>)> {
+    let host = qlr_core::plugins::host();
+    let mut entries: Vec<(String, Option<usize>)> = Vec::new();
+    for p in host.plugins() {
+        let fname = p
+            .file()
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("（未知）")
+            .to_string();
+        entries.push((fname, Some(p.extensions().len())));
+    }
+    let mut disabled = qlr_core::plugins::load_disabled(host.dir());
+    disabled.sort_by_key(|s| s.to_ascii_lowercase());
+    for fname in disabled {
+        if !entries.iter().any(|(n, _)| n.eq_ignore_ascii_case(&fname)) {
+            entries.push((fname, None));
+        }
+    }
+    entries
+}
+
+/// “插件”分类的行：每个已加载或已禁用插件一行 + “打开插件目录” + 说明。
 ///
 /// 插件是进程内 DLL，运行时无法卸载，所以这里只控制**下次启动**是否加载
-/// （写 `plugins.disabled.txt`）。行按下标引用 `qlr_core::plugins::host()` 的列表。
+/// （写 `plugins.disabled.txt`）。行按下标引用 [`plugin_entries`]。
 fn plugin_rows() -> Vec<Row> {
-    let host = qlr_core::plugins::host();
-    let mut rows: Vec<Row> = (0..host.plugins().len()).map(Row::Plugin).collect();
+    let count = plugin_entries().len();
+    let mut rows: Vec<Row> = (0..count).map(Row::Plugin).collect();
     if rows.is_empty() {
         rows.push(Row::Note(
             "（插件目录里没有加载到插件；把 DLL 放进 plugins\\ 后重启即可）",
@@ -258,26 +282,22 @@ fn plugin_rows() -> Vec<Row> {
 /// 插件行的左右两列文字：`（DLL 文件名（接管几种扩展名）, 启用状态）`。
 fn plugin_display(i: usize) -> (String, String) {
     let host = qlr_core::plugins::host();
-    let Some(p) = host.plugins().get(i) else {
+    let Some((fname, ext_count)) = plugin_entries().into_iter().nth(i) else {
         return ("    （插件已卸载）".to_string(), String::new());
     };
-    let fname = p
-        .file()
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("（未知）");
     let disabled = qlr_core::plugins::load_disabled(host.dir())
         .iter()
-        .any(|d| d.eq_ignore_ascii_case(fname));
-    let state = if disabled {
-        "已禁用 · 重启生效"
-    } else {
-        "已启用"
+        .any(|d| d.eq_ignore_ascii_case(&fname));
+    let left = match ext_count {
+        Some(n) => format!("    {fname}（{n} 种）"),
+        None => format!("    {fname}（未加载）"),
     };
-    (
-        format!("    {fname}（{} 种）", p.extensions().len()),
-        state.to_string(),
-    )
+    let state = match (disabled, ext_count) {
+        (true, _) => "已禁用 · 重启生效",
+        (false, None) => "已启用 · 重启加载",
+        (false, Some(_)) => "已启用",
+    };
+    (left, state.to_string())
 }
 
 /// 设置窗客户区宽度（物理像素）：左栏 + 右侧内容区（够放左名称 + 172 DIP 值列）。
@@ -1098,13 +1118,7 @@ fn on_click(hwnd: HWND, lparam: LPARAM) {
         Row::Plugin(i) => {
             let host = qlr_core::plugins::host();
             let dir = host.dir().to_path_buf();
-            if let Some(p) = host.plugins().get(i) {
-                let fname = p
-                    .file()
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("")
-                    .to_string();
+            if let Some((fname, _)) = plugin_entries().into_iter().nth(i) {
                 let cur = qlr_core::plugins::load_disabled(&dir)
                     .iter()
                     .any(|d| d.eq_ignore_ascii_case(&fname));
@@ -1129,7 +1143,7 @@ fn on_click(hwnd: HWND, lparam: LPARAM) {
                 .dir()
                 .to_string_lossy()
                 .into_owned();
-            let ok = qlr_platform::net::open_url(&dir);
+            let ok = qlr_platform::net::open_local_path(&dir);
             UI.with(|cell| {
                 if let Some(ui) = cell.borrow_mut().as_mut() {
                     ui.editing = None;

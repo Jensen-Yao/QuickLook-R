@@ -674,17 +674,19 @@ fn zoom_available() -> bool {
     .unwrap_or(false)
 }
 
-/// 顶栏"放大/缩小文字"：只改文本类字号（窗口不变），改完清折行缓存并按新宽度重排。
+/// 顶栏"放大/缩小文字"及 Ctrl+滚轮：只改当前窗口的文本类字号（窗口不变），改完清折行缓存并重排。
 ///
-/// 字号由 `window::set_text_zoom_permille` 全局持有（文本绘制与折行测量同源读它），
-/// 这里只需调整倍数；折行缓存按"行号"存且量宽按旧字号算过，必须先清掉再重绘。
-fn adjust_text_zoom(hwnd: HWND, factor: f32) {
-    let before = window::text_zoom_permille();
+/// 字号由 `window::set_text_zoom_permille_for` 按窗口持有，多窗口互不串扰；
+/// 折行缓存按"行号"存且量宽按旧字号算过，必须先清掉再重绘。
+pub(crate) fn adjust_text_zoom(hwnd: HWND, factor: f32) {
+    let before = window::text_zoom_permille_for(hwnd);
     let target = (before as f32 * factor).round() as u32;
-    let after = window::set_text_zoom_permille(target);
+    let after = window::set_text_zoom_permille_for(hwnd, target);
     if after != before {
+        textsel::clear();
         with_state(|s| s.wrap_cache.clear());
         window::invalidate(hwnd);
+        log_info!(SCOPE, "TEXT ZOOM {before}‰ -> {after}‰");
     }
 }
 
@@ -1085,6 +1087,7 @@ pub(crate) fn gpu_chrome_present(hwnd: HWND, force: bool) {
 }
 
 pub(crate) fn repaint(hwnd: HWND) {
+    let _zoom_guard = window::enter_text_zoom(hwnd);
     // 1.15.13 test：图片走 DirectComposition swap chain，旧 GDI/WM_PAINT 的内容通道让位。
     // 但 DComp visual 在 HWND 的 GDI 内容之上：普通 paint_chrome_strip 会被它整条盖住
     // （用户反馈「顶栏按钮看不到但能点」）。这里把顶栏也画成一张离屏 BGRA 位图，
@@ -1638,30 +1641,33 @@ pub(crate) fn repaint(hwnd: HWND) {
                             };
                             body.push((text, style, number));
 
-                            // 记录这条可视行 → 原文字符的映射。片段取 `wrapped[k]`（不含补的 `…`）。
-                            let piece: &str = &wrapped[k];
+                            // 记录这条可视行 → 原文字符的映射；折行截断时末尾可能拼了合成的 `…`，先剥掉以免切片落进多字节边界。
+                            let piece: &str = wrapped[k].strip_suffix('…').unwrap_or(&wrapped[k]);
                             let from = char_cursor.min(line.len());
-                            let start_byte = line[from..]
-                                .find(piece)
-                                .map(|p| from + p)
-                                .unwrap_or(char_cursor);
-                            let char_start = line[..start_byte].chars().count();
-                            let char_len = piece.chars().count();
-                            char_cursor = (start_byte + piece.len()).min(line.len());
-                            while char_cursor < line.len() {
-                                let ch = line[char_cursor..].chars().next().unwrap();
-                                if ch.is_whitespace() {
-                                    char_cursor += ch.len_utf8();
-                                } else {
-                                    break;
+                            if let Some(rel) = line.get(from..).and_then(|tail| tail.find(piece)) {
+                                let start_byte = from + rel;
+                                let char_start = line[..start_byte].chars().count();
+                                let char_len = piece.chars().count();
+                                char_cursor = (start_byte + piece.len()).min(line.len());
+                                while char_cursor < line.len() {
+                                    let Some(ch) =
+                                        line.get(char_cursor..).and_then(|t| t.chars().next())
+                                    else {
+                                        break;
+                                    };
+                                    if ch.is_whitespace() {
+                                        char_cursor += ch.len_utf8();
+                                    } else {
+                                        break;
+                                    }
                                 }
+                                geom_rows.push(GeomRow {
+                                    source_line: i,
+                                    char_start,
+                                    char_len,
+                                    style: to_text_style(style),
+                                });
                             }
-                            geom_rows.push(GeomRow {
-                                source_line: i,
-                                char_start,
-                                char_len,
-                                style: to_text_style(style),
-                            });
                         }
                     }
                 } else {

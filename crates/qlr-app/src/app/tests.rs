@@ -565,6 +565,97 @@ fn media_window_size_locks_to_picture_aspect() {
 }
 
 #[test]
+fn landscape_files_ignore_portrait_remembered_size_and_keep_aspect() {
+    let work = RECT {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1080,
+    };
+    let config = Config::default();
+    dpi::seed_thread(96);
+    let chrome = window::chrome_height();
+    let portrait_mem = Some((500, 950));
+
+    // 横版 PDF / Word / PPTX / SVG / 图片在记忆了竖长条尺寸时，必须回到横版且保持文件比例。
+    for (kind, nat) in [
+        (format::Kind::Pdf, (1123u32, 794u32)),
+        (format::Kind::Document, (1123, 794)),
+        (format::Kind::Presentation, (1280, 720)),
+        (format::Kind::Svg, (1200, 800)),
+        (format::Kind::Image, (1600, 900)),
+    ] {
+        let (w, h) = window_size_for(work, kind, Some(nat), &config, portrait_mem);
+        let ch = h - chrome;
+        assert!(w > ch, "{kind} 横版文件不应被竖版记忆压成竖窗：{w}x{h}");
+        assert!(w >= 900, "{kind} 横版文件不应被窄记忆压得过小：{w}x{h}");
+        let want = (w as f64 * nat.1 as f64 / nat.0 as f64).round() as i32;
+        assert!(
+            (ch - want).abs() <= 1,
+            "{kind} 内容区 {w}x{ch} 未保持 {:?} 比例（期望高 {want}）",
+            nat
+        );
+    }
+
+    // 竖版 PDF 记忆了宽横版尺寸时也必须回到竖版。
+    let (w, h) = window_size_for(
+        work,
+        format::Kind::Pdf,
+        Some((794, 1123)),
+        &config,
+        Some((1200, 800)),
+    );
+    assert!(w < h - chrome, "竖版 PDF 不应被横版记忆拉成横窗：{w}x{h}");
+
+    // 同为竖版但记忆成极细长条时，开窗仍按 A4 比例夹回，避免一直是竖长条。
+    let (w, h) = window_size_for(
+        work,
+        format::Kind::Pdf,
+        Some((794, 1123)),
+        &config,
+        Some((400, 1000)),
+    );
+    let ch = h - chrome;
+    let want = (w as f64 * 1123.0 / 794.0).round() as i32;
+    assert!(
+        (ch - want).abs() <= 1,
+        "竖版 PDF 内容区 {w}x{ch} 未保持 A4 比例（期望高 {want}）"
+    );
+}
+
+#[test]
+fn ctrl_wheel_routes_zoom_by_kind() {
+    for k in [
+        format::Kind::Text,
+        format::Kind::Markdown,
+        format::Kind::Html,
+    ] {
+        assert_eq!(ctrl_wheel_action(Some(k), false), CtrlWheelAction::TextZoom);
+        assert_eq!(ctrl_wheel_action(Some(k), true), CtrlWheelAction::None);
+    }
+    for k in [
+        format::Kind::Image,
+        format::Kind::Pdf,
+        format::Kind::Document,
+        format::Kind::Presentation,
+        format::Kind::Svg,
+    ] {
+        assert_eq!(ctrl_wheel_action(Some(k), false), CtrlWheelAction::ViewZoom);
+    }
+    assert_eq!(
+        ctrl_wheel_action(Some(format::Kind::Folder), false),
+        CtrlWheelAction::None
+    );
+    assert_eq!(
+        ctrl_wheel_action(Some(format::Kind::Sheet), false),
+        CtrlWheelAction::None
+    );
+    assert!((zoom_factor_for_notches(1) - 1.1).abs() < 1e-4);
+    assert!((zoom_factor_for_notches(-1) - 1.0 / 1.1).abs() < 1e-4);
+    assert!((zoom_factor_for_notches(0) - 1.0).abs() < 1e-6);
+}
+
+#[test]
 fn audio_track_rect_is_padded_and_inside_the_bar() {
     // 1.15.18：点音频进度条要能定位（对齐视频）。命中的轨道与绘制用的宽度必须同源，
     // 否则会出现"看起来点在轨道上、实际没反应"或"点外侧也跳"。

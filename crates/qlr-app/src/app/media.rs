@@ -769,9 +769,13 @@ pub(crate) fn playback_active() -> bool {
 /// 预览窗 `WS_EX_NOACTIVATE` 永远拿不到键盘焦点，空格/方向键只能靠全局钩子旁听。
 /// 钩子只在 `MEDIA_KEYS` 为真（即预览开着且确有音频/视频在播）时，才按"不依赖焦点"的宽松判据转发这些键——否则会把记事本/资源的空格、方向键抢走。
 pub(crate) fn sync_media_keys() {
-    let on =
-        with_state(|s| s.visible && (s.audio.is_some() || s.video.is_some() || s.mpv.is_some()))
-            .unwrap_or(false);
+    // 多窗口（对比模式）：任一可见会话里存在音频/视频预览，就保留媒体键拦截。
+    let on = super::session::preview_keys().into_iter().any(|k| {
+        with_session(k, || {
+            with_state(|s| s.visible && (s.audio.is_some() || s.video.is_some() || s.mpv.is_some()))
+                .unwrap_or(false)
+        })
+    });
     qlr_platform::hotkey::set_media_keys(on);
 }
 

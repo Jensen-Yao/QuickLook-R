@@ -108,7 +108,10 @@ pub(crate) fn open_shell_preview(path: Option<&Path>) -> bool {
     let content = shell_content_rect(preview.raw(), owns_input);
     match shellpreview::ShellPreview::open(path, preview.raw(), content) {
         Some(handle) => {
-            with_state(|s| s.shell_preview = Some(handle));
+            with_state(|s| {
+                s.shell_token = s.shell_token.wrapping_add(1);
+                s.shell_preview = Some(handle);
+            });
             // 旧内容顶到最前面盖住新的（新子窗口建出来就在最上层，会被它挡住）。
             if let Some(previous) = old.take() {
                 previous.raise();
@@ -139,6 +142,7 @@ pub(crate) fn open_shell_preview(path: Option<&Path>) -> bool {
             with_state(|s| {
                 s.shell_input_pending = owns_input;
                 s.shell_poll = 0;
+                s.shell_swap_poll = 0;
             });
             if let Some(preview) = with_state(|s| s.preview) {
                 window::start_timer(preview.raw(), TIMER_SHELL_INPUT, SHELL_POLL_MS);
@@ -276,16 +280,26 @@ pub(crate) fn sync_shell_rect() {
     let owns = with_state(|s| s.shell_owns_input).unwrap_or(false);
     let content = shell_content_rect(preview.raw(), owns);
     // **锁外**调 COM：`SetRect` 会把消息泵回我们自己的窗口过程，持锁调用必然自等（#139 那一族）。
-    // 所以先把句柄从 `State` 里取出来，调用完再放回去；这段窗口里别的路径看到 `None`，
-    // 只会跳过"跟处理器有关"的操作，不会崩。
-    let Some(mut handle) = with_state(|s| s.shell_preview.take()).flatten() else {
+    // 同时带上代数令牌：期间若隐藏或切换了文件，归还时不能复活旧句柄，更不能在持锁状态下 drop 新句柄。
+    let Some((token, mut handle)) =
+        with_state(|s| s.shell_preview.take().map(|h| (s.shell_token, h))).flatten()
+    else {
         return;
     };
     log_debug!(SCOPE, "处理器重新对齐到 {content:?}");
     handle.set_rect(content);
-    with_state(|s| {
-        s.shell_preview = Some(handle);
-    });
+    let stale = with_state(|s| {
+        if s.visible && s.shell_token == token && s.shell_preview.is_none() {
+            s.shell_preview = Some(handle);
+            None
+        } else {
+            Some(handle)
+        }
+    })
+    .flatten();
+    if let Some(old) = stale {
+        retire_shell_preview(Some(old));
+    }
 }
 
 /// 系统预览处理器该占的那块矩形（1.7.7）。
@@ -356,7 +370,9 @@ pub(crate) fn focus_shell_content() {
     // 1.8.1：交给处理器**自己**设焦点（`IPreviewHandler::SetFocus`）——Excel 的预览是
     // OLE 就地激活对象，只把焦点塞给它的容器层（`EXCEL9`）时表格"看得见、点不动"，
     // 单元格选不中。COM 调用会把消息泵回我们，所以必须**锁外**调（CONVENTIONS #145）。
-    let Some(mut handle) = with_state(|s| s.shell_preview.take()).flatten() else {
+    let Some((token, mut handle)) =
+        with_state(|s| s.shell_preview.take().map(|h| (s.shell_token, h))).flatten()
+    else {
         return;
     };
     let target = handle.nav_target();
@@ -364,7 +380,18 @@ pub(crate) fn focus_shell_content() {
     let com_focused = handle.set_com_focus();
     let focused = com_focused || target.map(window::focus_child).unwrap_or(false);
     IN_FOCUS_TRANSFER.set(false);
-    with_state(|s| s.shell_preview = Some(handle));
+    let stale = with_state(|s| {
+        if s.visible && s.shell_token == token && s.shell_preview.is_none() {
+            s.shell_preview = Some(handle);
+            None
+        } else {
+            Some(handle)
+        }
+    })
+    .flatten();
+    if let Some(old) = stale {
+        retire_shell_preview(Some(old));
+    }
     if focused {
         log_debug!(SCOPE, "焦点已交给预览处理器（滚轮/滚动条可用）");
     }
