@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     打发布包：dist\qlrust-<版本>-win64\ + 同名 zip + SHA256SUMS.txt。
 
