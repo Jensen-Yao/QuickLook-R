@@ -1521,7 +1521,7 @@ media 15 / mediashape 13。
 
 ### 2026-12-30 · 已发布 1.15.18（本地提交 + 打包 + 覆盖安装）
 
-- 提交：本地 `main` 共 12 个提交（`ebfdaa8..7ad425e`）：`1e17029` core / `a5951c9` render / `0e03ca2` platform / `4d9e859` app / `71f838f` plugins / `3d1b537` scripts / `8a01c66` docs / `eebe38e` 版本号 / `3d451fd` Cargo.lock / `b4e72e0` + `340d13e` pack.ps1 兼容 PS5.1 / `7ad425e` verify 脚本 PS5.1 + README 插件数。**未 push、未打 tag**。
+- 提交：本地 `main` 共 14 个提交（`ebfdaa8..HEAD`）：`1e17029` core / `a5951c9` render / `0e03ca2` platform / `4d9e859` app / `71f838f` plugins / `3d1b537` scripts / `8a01c66` docs / `eebe38e` 版本号 / `3d451fd` Cargo.lock / `b4e72e0` + `340d13e` pack.ps1 兼容 PS5.1 / `7ad425e` verify 脚本 PS5.1 + README 插件数 / `aa0afa1` 发布记录 / 末条 tag 与 403 记录。本地 annotated tag `v1.15.18` 已打；**未 push（远端 403）**。
 - 版本号：三处同步 `1.15.18`（`Cargo.toml` / `qlrust.rc` 四份 / `README.md`）+ `CHANGELOG.md`；`Cargo.lock` 12 个 workspace crate 跟随。
 - 新增修复（超出准备批次）：
   1. `folder::local_label` 负时区下 1970 年前 FILETIME 下溢显示成 60056 年 → 转换前拦截；单测改时区无关；
@@ -1530,4 +1530,4 @@ media 15 / mediashape 13。
 - 产物：`dist\qlrust-1.15.18-win64.zip` **21,500,754 字节**，SHA256 `4c56f202bb50e9099787a445e7a40446620140c7fd8410de5ae696e1cb57131a`；`qlrust.exe` **4,570,624 字节**（版本资源 1.15.18.0）；6 个插件 + `pdfium.dll` + `libmpv-2.dll` + `libgcc_s_seh-1.dll` + `libwinpthread-1.dll` + `portable.lock` + `README.txt` + `SHA256SUMS.txt`。本机缺 Windows SDK `rc.exe`，资源用 MinGW `windres` 编成 COFF 后以 `RUSTFLAGS=-C link-arg=…` 链接。
 - 安装：覆盖复制到 `%LOCALAPPDATA%\Programs\QLRust`，卸载项 `DisplayVersion=1.15.18`，开机自启保持；实机 `=== 启动 QLRust 1.15.18 ===`、`loaded=6 extensions=58 errors=0`，图片 9 ms / PDF 4 ms / 视频 libmpv 正常，无 ERROR。
 - 已知：`scripts/install.ps1` 本机二次运行会卡在复制后（CPU 空转，未定位）；本次未用它，改手动覆盖 exe/插件并更新卸载项。桌面端到端脚本（docx/pptx/sheet/media/multiwin）因缺夹具未跑。
-- 下一步：确认后 `git push origin main --tags` 并打 annotated tag `v1.15.18`、创建 GitHub Release（上传 zip + SHA256SUMS）；在带夹具机器补跑端到端；排查 `install.ps1` 二次运行卡住。
+- 下一步：`git push` 被 GitHub 拒绝（`Permission to Lovepeace-art/QuickLook-R.git denied to Jensen-Yao`，403），需仓库所有者把当前账号加入协作者或用所有者账号推送；有权限后 `git push origin main --tags`，再创建 GitHub Release（上传 `dist\qlrust-1.15.18-win64.zip` + SHA256SUMS）；在带夹具机器补跑端到端；排查 `install.ps1` 二次运行卡住。

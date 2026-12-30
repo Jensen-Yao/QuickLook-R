@@ -5379,7 +5379,7 @@ PDF 多页连续滚动与图片贴图原先把 `FillRect(白) + StretchDIBits` �
 - `scripts/verify-unsafe-safety.ps1` → **2 PASS / 0 FAIL**（未注释=0）
 - `scripts/collect-diag.ps1` PS 5.1 解析错误 `12 -> 0`；`scripts/uninstall.ps1` 解析错误 `0`
 
-## 2026-12-30 · 1.15.18 发布：版本号同步 / 12 个本地提交 / 回归 558 / 打包并覆盖安装
+## 2026-12-30 · 1.15.18 发布：版本号同步 / 14 个本地提交 / 回归 558 / 打包并覆盖安装
 
 ### 做了什么
 
@@ -5399,6 +5399,6 @@ PDF 多页连续滚动与图片贴图原先把 `FillRect(白) + StretchDIBits` �
 
 ### 未做 / 已知
 
-- 未 `git push`、未打 `v1.15.18` tag（本地 main 已就绪 12 个提交）。
+- 本地已创建 annotated tag `v1.15.18`（指向发布记录提交 `aa0afa1`）；未 `git push` —— 远端 `Lovepeace-art/QuickLook-R` 对当前账号 Jensen-Yao 返回 `Permission ... denied`（403），需要仓库所有者/协作者权限。
 - 桌面端到端 `smoke.ps1` / `verify-docx` / `verify-pptx` / `verify-sheet` / `verify-media` / `verify-multiwin` 未跑（本机无夹具）；仅实机验证了图片 / PDF / 视频。
 - `scripts/install.ps1` 在本机第二次运行时在复制文件后卡住（CPU 空转、卸载项未更新），本次改为停止进程后覆盖复制 exe/插件并手动更新卸载项版本；脚本卡住问题待查。
