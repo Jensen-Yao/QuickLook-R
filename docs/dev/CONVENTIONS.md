@@ -2879,3 +2879,29 @@ lo = min_window_w / base_w
 - **根因**：`crates/qlr-platform/src/image_layer.rs` 的 `static LAYER: OnceLock<Mutex<Option<Layer>>>` 是单例；`show(hwnd, work)` 发现 `layer.hwnd != hwnd` 就 `*g = None` 重建 Layer，旧窗口的 DComp visual 被拆掉，于是黑屏。1.12.0 会话化多窗口时 session/preview 都按窗口了，只有图片 layer 还是全局；`qlr-app/src/app/chrome.rs` 的 `LAST_CHROME_W: AtomicI32` 同理。
 - **修法**：`static LAYERS: OnceLock<Mutex<HashMap<isize, Layer>>>`（`key = hwnd.0 as isize`），`is_active/has_chrome/hide/set_image/set_chrome/clear_chrome/present/present_offset/present_at/show` 全部加 `hwnd` 入口参数；`hide(hwnd)` 只删自己的 map 项；`chrome.rs` 改 `LAST_CHROME_W: OnceLock<Mutex<HashMap<isize, i32>>>` 并让 `forget_gpu_chrome(hwnd)` 只清自己；app 侧 17 处调用点传对应窗口。
 - **量**：`scripts/verify-multiwin.ps1` 新增 9 条（ImageA→pin→ImageB→回看旧窗），从 9 PASS 到 **18 PASS / 0 FAIL**；旧窗 ink 0.988 锁前/锁后不变，新窗 1.000，`新建 GPU 图片层` 日志 =2。
+
+## #321 docx 找不到 `<w:pgSz>` / `<w:pgMar>` 且同段双图被拆页
+
+- **症状**：横向 Word 页面被按默认竖版 A4 排版，同页并排的两张截图被拆成两页；横向图片/PDF 受竖版记忆尺寸影响仍开竖长条窗口。
+- **根因**：旧 `find_tag_attrs` 搜 `"<pgSz"` / `"<pgMar"` 无法匹配带命名空间前缀的 `<w:pgSz>` / `<w:pgMar>`；图片按单个 `Flow::Image` 纵排且空图段附带空 `Flow::Para`；`window_size_for` 未在方向冲突时丢弃旧 `remembered` 尺寸。
+- **修法**：改为 `parse_page_setup` + `apply_pg_sz`（处理 `orient` 互换）+ `apply_pg_mar` 并取最后直接子 `body/sectPr`；改为 `Flow::ImageRow` + `pack_image_rows`；`window_size_for` 对全部 `kind.has_natural_size()` 忽略方向冲突的记忆尺寸并锁比例。
+
+## #322 WinHTTP 重定向禁止降级常量与策略值写错
+
+- **症状**：`net.rs` 设 `WINHTTP_OPTION_REDIRECT_POLICY` 时实际传了错误选项号 `108` 与值 `0`，且未校验返回值。
+- **修法**：改为官方常量 `88` 与 `1`（`WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP`）并校验返回值；同时检查 `WinHttpReadData` 失败并返回 `Err`。
+
+## #323 `cover_ranges` 必须保 `f32`；科学计数法别用 `powi` 也别连乘 10
+
+- **症状**：`scale.rs::cover_ranges` 改成 `f64` 后 `downscale_matches_image_crate` 像素不一致；`sheet/numfmt.rs::scientific` 用 `10f64.powi(-310)` 在次正规数上得到 `inf`，改连乘/连除 `10.0` 后又在 `1e-12` 上产生 `9.999999999999999E-13` 漂移。
+- **修法**：`cover_ranges` 保留 `f32`（仅加 `checked_mul` 与 `lo.saturating_add(1)`）；`scientific` 借用标准库 `format!("{:.*e}", ...)` 精确转换（`1e-310 -> "1E-310"`、`1e-12 -> "1E-12"`）。
+
+## #324 `MF_SOURCE_READER_ENABLE_AUDIO_PROCESSING` 在 Windows SDK 中不存在
+
+- **症状**：`qlr-render/src/media.rs` 硬编码了一个无效 GUID 作为音频处理器属性键。
+- **修法**：移除该常量，直接向 `MFCreateSourceReaderFromURL` 传 `None`，由 `SetCurrentMediaType` 完成重采样/声道协商；同时日志统一改 `display_name(path)` 不写完整路径。
+
+## #325 多窗口隔离要连带隔离浮层、定时器、扫描代数与文字缩放桶
+
+- **症状**：锁定多窗时，视频浮层（`strip_layer::LAYER`）、缩放补间定时器（`ZOOM_ANIM_TIMER`）、列表/扫描槽（`ARCHIVE`/`SCAN`）、文字缩放（`TEXT_ZOOM_PERMILLE`）、`hide_preview` 的全局热键关闭/共享缓存释放及 `sync_media_keys` 会互相覆盖或误伤存活置顶窗；取消扫描后重扫同一目录时旧线程收尾可能覆盖新进度。
+- **修法**：`strip_layer` / `ARCHIVE` / `SCAN` / `TEXT_ZOOM_MAP` 改为按 `HWND` 键隔离；`ZOOM_ANIM_TIMER` 下沉到 `State::zoom_anim_timer`；`ScanState` 增单调 `scan_gen`（避开 Rust 2024 保留关键字 `gen`）；`enter_text_zoom(hwnd)` 守卫配合按 `zoom_permille` 分桶的 `FontSet`（`MAX_BUCKETS = 8`）避免跨窗抖动重建 `HFONT`；`hide_preview` 仅在无其他可见窗时收全局热键与共享缓存。

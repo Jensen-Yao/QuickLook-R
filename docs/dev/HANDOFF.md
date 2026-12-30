@@ -1500,3 +1500,22 @@ media 15 / mediashape 13。
 - 已改（本地提交）：`image_layer.rs` 改 `LAYERS: OnceLock<Mutex<HashMap<isize, Layer>>>`（key=`hwnd.0 as isize`）并把 `is_active/has_chrome/show/hide/set_image/set_chrome/clear_chrome/present/present_offset/present_at` 全加 `hwnd` 参数；`LAST_CHROME_W` 改 per-window HashMap，`forget_gpu_chrome(hwnd)` 只清本窗；`render.rs/input.rs/show.rs` 17 处调用点传对应窗口；`verify-multiwin.ps1` 加「4) GPU 图片层的多窗口回归」9 条（原 9 → 18 PASS）。
 - 回归：`cargo test --workspace` **550 passed / 0 failed / 18 ignored**；fmt/clippy 零；`verify-layers.ps1` 19 PASS；`verify-multiwin.ps1` **18 PASS**；verify-docx 29 / verify-pptx 30 / verify-sheet 15 PASS；`smoke.ps1` 16 PASS / 1 FAIL（已知环境坑）。
 - 新坑 CONVENTIONS #320。
+
+### 2026-12-29 · 1.15.18 发布准备（接力说明）
+
+- 现状：方案 C（维持纯原生 Win32，不引入 CPUI）四轮修复已在工作区完成，累计修改 64 个源码/脚本文件 + 本批 4 份开发文档（未提交、未 bump 版本号、未打 tag）。`v1.15.17` 已在 `ebfdaa8` 发布，本批修复建议以 **`1.15.18`** 发版。
+- 回归命令（已全绿）：
+  - `cargo fmt --all -- --check` → 退出码 `0`
+  - `cargo clippy --all-targets -- -D warnings` → 退出码 `0`
+  - `$env:TEMP="$PWD\target\test-temp"; $env:TMP=$env:TEMP; cargo test --workspace --no-fail-fast` → **558 passed / 0 failed / 18 ignored**
+  - `pwsh -NoProfile -File scripts/verify-layers.ps1` → **19 PASS / 0 FAIL**
+  - `pwsh -NoProfile -File scripts/verify-docsync.ps1` → **8 PASS / 0 FAIL**
+  - `pwsh -NoProfile -File scripts/verify-prod-panics.ps1` → **3 PASS / 0 FAIL**（`unwrap=17 <= 18`、`expect=1`、`panic=1`）
+  - `pwsh -NoProfile -File scripts/verify-unsafe-safety.ps1` → **2 PASS / 0 FAIL**
+- 发版前待办（需用户环境/确认）：
+  1. 配置 Git `user.name` / `user.email`，按模块拆分本地 commit（`AGENTS.md` §9.1）；
+  2. 三处同步版本号到 `1.15.18`（`Cargo.toml`、`crates/qlr-app/resources/qlrust.rc`、`README.md`）并跟随更新 `Cargo.lock`；
+  3. 打包需提供外部 DLL（当前工作区与 `..\_bench` 未见 `pdfium.dll` / `libmpv-2.dll`）：`pwsh -NoProfile -File scripts\pack.ps1 -Version 1.15.18 -Pdfium <pdfium.dll路径> -MpvDll <libmpv-2.dll路径> -SkipBuild`；
+  4. 在带夹具的交互桌面跑 `smoke.ps1` / `verify-docx.ps1` / `verify-pptx.ps1` / `verify-sheet.ps1` / `verify-multiwin.ps1` / `verify-media.ps1` 实机验收（重点复测横图/PDF 窗口比例、上传过的 docx 同页双图、`Ctrl+滚轮`、多窗独立缩放与浮层）。
+- 已知未动边界项：`COPY_HOTKEY_ID`（Win32 桌面全局唯一）、`qlr-plugin-fidelity` 返回码（ABI v1 冻结）、`qlr-plugin-image` WIC EXIF 旋转（需新增 `windows` metadata/variant features）、`scripts/verify-office.ps1` 过期断言。
+

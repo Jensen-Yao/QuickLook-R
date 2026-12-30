@@ -5356,3 +5356,25 @@ PDF 多页连续滚动与图片贴图原先把 `FillRect(白) + StretchDIBits` �
 - `scripts/verify-multiwin.ps1` **18 PASS / 0 FAIL / 0 SKIP**（改前 9）：旧窗 ink 0.988 锁前/锁后不变，新窗 1.000，new_layers=2。
 - `cargo fmt --all -- --check` 零输出；`cargo clippy --all-targets -- -D warnings` 零输出（首次 `present_at` 8 参 → `too_many_arguments`，加 `#[allow(clippy::too_many_arguments)]`）；`cargo test --workspace` **550 passed / 0 failed / 18 ignored**；`verify-layers.ps1` **19 PASS**；`verify-docx.ps1` **29 PASS**、`verify-pptx.ps1` **30 PASS**、`verify-sheet.ps1` **15 PASS**；`smoke.ps1` **16 PASS / 1 FAIL**（同一已知 agent 会话环境坑）。
 - `cargo build --release` → `qlrust.exe` 4,561,920 字节。
+
+## 2026-12-29 · 1.15.18 准备：窗口比例 / docx 同行图文 / Ctrl+滚轮缩放 / 全仓审计四轮修复（未提交、未打 tag）
+
+> 承接用户反馈（横图/PDF 仍开竖窗、docx 同页双图拆两页、`Ctrl+滚轮`缩放）与全仓 bug 审计（方案 C：维持纯原生 Win32，不引入 CPUI）。本轮改动尚在工作区（未 commit、未 bump `Cargo.toml`/`qlrust.rc`/`README.md` 版本号，等待确认发版并配置 Git 身份）。
+
+### 做了什么（累计 64 个文件）
+
+- **窗口比例与交互**：`show.rs::window_size_for` 对全部 `kind.has_natural_size()` 格式按比例锁定并在方向冲突时忽略旧记忆尺寸；`docx.rs` 修正带命名空间前缀的 `<w:pgSz>` / `<w:pgMar>` 与横竖交换，新增 `Flow::ImageRow` 使同段图片横排同页；新增 `window::ctrl_down()` 与 `input.rs::handle_ctrl_wheel` 支持预览窗内 `Ctrl+滚轮` 缩放。
+- **安全 / 并发 / 网络与更新**：`net.rs` 修正 `WINHTTP_OPTION_REDIRECT_POLICY`（`108 -> 88`、值 `0 -> 1`）、检查 `WinHttpReadData` 失败、`split_url` 支持无 `/` query 与 IPv6、`open_url` 限定 `http(s)` 并拆出 `open_local_path`；`update.rs` 增加 `DOWNLOADING` 互斥、安全文件名校验、`https://` 与缺失 `sha256` fail-closed；`qlr-core::update::Sha256` 改为零依赖流式 64 KB 分块校验；新增 `ipc::WM_QLR_UPDATE_CHECKED` 将检查时间落盘迁回 UI 线程并给 `Config::save` 加进程级 `SAVE_LOCK`。
+- **多窗口隔离**：`strip_layer::LAYER`、`archive.rs` 的 `ARCHIVE`/`SCAN`（附 `scan_gen` 防取消后重扫同目录迟到覆盖）、`State::zoom_anim_timer`、`window/text.rs` 的 `TEXT_ZOOM_MAP` + `enter_text_zoom` 作用域守卫及按缩放分桶的 `FontSet`（`MAX_BUCKETS = 8`）全部按窗口隔离；`hide_preview()` 仅在无其他可见窗时关闭全局热键开关与释放共享缓存；`sync_media_keys()` 遍历全部可见会话。
+- **平台 / 路由 / 解析 / 插件与脚本**：`hotkey.rs` 回调零分配无锁化与 `KEY_DOWN_VK` 精确配对；`image_layer.rs` 去掉 `D3D11CreateDevice` 两处 `.unwrap()` 并补 `detach()`；`backend.rs` 让已加载插件认领的扩展名优先于 `sniff()`（修复 `.srt`/`.eml`/RAW 被误抢）；`image_view.rs` / `docx.rs` / `pptx.rs` 支持 EXIF 方向；`media.rs` 移除无效硬编码 `MF_SOURCE_READER_ENABLE_AUDIO_PROCESSING` GUID，并清理 `media.rs` / `qlr-render/src/lib.rs` 日志里的完整路径；`selection.rs` 在 Explorer 重启后 `IShellWindows::Count` 失败时重建重试；`folder.rs` 用 `Condvar` 替代 `yield_now` 忙等；`thumbnail.rs` 并发封顶 `MAX_INFLIGHT = 4`；`sheet.rs` 支持 `date1904`（+1462 天）并修复 `SheetWindow::find` O(N²)；`sheet/numfmt.rs::scientific` 改用标准库 `{:.*e}`；`scale.rs` 保留 `f32` 与 `thumbnail` 逐字节一致；`pptx`/`docx`/`epub`/`archive`/`html_style`/`markdown`/`xls`/`downscale`/`pdf`/`svg` 加固上限与边界；`qlr-plugin-{font,office,tar,textfmt,demo}` 补齐 FFI 释放、`HFONT` 归还、深度与边界校验；`scripts/` 更新 `collect-diag.ps1` UTF-8 BOM、`uninstall.ps1` 目录保护与 `-LiteralPath`、`pack.ps1` 排除 `qlr_plugin_demo.dll`、`install.ps1` / `verify-mediashape.ps1` 依赖 DLL、`make-fixtures.ps1`、`verify-docsync.ps1`。
+
+### 验证（未跑桌面端到端脚本；release 构建待收尾输出）
+
+- `cargo fmt --all -- --check` → 退出码 `0`
+- `cargo clippy --all-targets -- -D warnings` → 退出码 `0`
+- `cargo test --workspace --no-fail-fast`（`TEMP`/`TMP` 指 `<仓库>\target\test-temp`）→ **558 passed / 0 failed / 18 ignored**
+- `scripts/verify-layers.ps1` → **19 PASS / 0 FAIL**
+- `scripts/verify-docsync.ps1` → **8 PASS / 0 FAIL**
+- `scripts/verify-prod-panics.ps1` → **3 PASS / 0 FAIL**（生产 `unwrap=17 <= 18`、`expect=1`、`panic=1`）
+- `scripts/verify-unsafe-safety.ps1` → **2 PASS / 0 FAIL**（未注释=0）
+- `scripts/collect-diag.ps1` PS 5.1 解析错误 `12 -> 0`；`scripts/uninstall.ps1` 解析错误 `0`
