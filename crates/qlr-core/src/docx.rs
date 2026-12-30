@@ -23,23 +23,26 @@ pub const EMU_PER_PX: i64 = 9_525;
 /// 用于页尺寸 `w:pgSz`、页边距 `w:pgMar`、缩进 `w:ind`、表格行高 `w:trHeight` 等。
 pub const TWIPS_PER_PX: i64 = 15;
 
-/// EMU → 像素（四舍五入，负数/极小值夹到 0）。
+/// EMU → 像素（四舍五入，负数/极小值夹到 0，溢出夹到 `i32::MAX`）。
 pub fn emu_to_px(emu: i64) -> i32 {
     if emu <= 0 {
         return 0;
     }
-    ((emu + EMU_PER_PX / 2) / EMU_PER_PX) as i32
+    let v = (i128::from(emu) + i128::from(EMU_PER_PX) / 2) / i128::from(EMU_PER_PX);
+    v.clamp(0, i128::from(i32::MAX)) as i32
 }
 
-/// twips → 像素（四舍五入；负缩进保留符号）。
+/// twips → 像素（四舍五入；负缩进保留符号，溢出夹到 `i32` 范围）。
 pub fn twips_to_px(twips: i64) -> i32 {
-    let half = TWIPS_PER_PX / 2;
-    let v = if twips >= 0 {
-        (twips + half) / TWIPS_PER_PX
+    let half = i128::from(TWIPS_PER_PX) / 2;
+    let t = i128::from(twips);
+    let d = i128::from(TWIPS_PER_PX);
+    let v = if t >= 0 {
+        (t + half) / d
     } else {
-        -((-twips + half) / TWIPS_PER_PX)
+        -((-t + half) / d)
     };
-    v as i32
+    v.clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32
 }
 
 /// 字号（0.1 pt 单位）→ 物理像素高度（96 DPI，四舍五入，至少 1）。

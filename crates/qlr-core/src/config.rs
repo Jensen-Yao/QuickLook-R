@@ -410,8 +410,13 @@ impl Config {
         self
     }
 
-    /// 原子保存：先写 `.tmp` 再 rename，避免掉电/崩溃留下半个文件。
+    /// 原子保存：串行化后先写 `.tmp` 再 rename，避免并发保存争抢同一临时文件或留下半个文件。
     pub fn save(&self, path: &Path) -> Result<()> {
+        static SAVE_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        let _guard = SAVE_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }

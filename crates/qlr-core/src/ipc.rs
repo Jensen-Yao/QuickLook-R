@@ -60,6 +60,8 @@ pub const WM_QLR_FOLDER_SCAN: u32 = 0x8000 + 0x5A;
 /// "等缩略图"切到"大图标版"。**不携带数据**：像素在 `thumbnail` 的缓存里，
 /// 按"小写全路径 + 请求尺寸"取，投递语义只是"该重画了"。
 pub const WM_QLR_THUMB: u32 = 0x8000 + 0x5B;
+/// 后台更新检查成功完成：通知 UI 线程在主线程更新 `last_update_check` 并落盘，避免与设置保存竞态。
+pub const WM_QLR_UPDATE_CHECKED: u32 = 0x8000 + 0x5C;
 /// `COPYDATASTRUCT.dwData` 魔数，用来识别"这是我们自己的载荷"。
 pub const COPYDATA_MAGIC: usize = 0x514C_5253; // "QLRS"
 /// 载荷上限：路径最长 32K 字符的极端情况也够用，同时挡住异常大的数据。
